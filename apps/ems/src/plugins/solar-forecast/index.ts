@@ -9,6 +9,7 @@ import { parseGpsCoordinate } from "@emsd/core";
 import { openMeteoWeatherPlugin } from "./open-meteo";
 
 export interface WeatherForecastRequest {
+  signal?: AbortSignal;
   hours: number;
   periodMinutes: number;
   site: SiteRecord;

@@ -43,6 +43,10 @@
 - Evaluate the daemon and UI solar prediction algorithm over local history: `bun run solar-prediction:evaluate`
 - Evaluate the dynamic price target method over local history: `bun run dynamic-price-target:evaluate`
 
+- Inspect an archived replay month read-only (UTC): `bun scripts/read-replay-archive.ts YYYY-MM`
+- Compare winter policies using archived as-of inputs: `TZ=Europe/Amsterdam bun scripts/replay-battery.ts BATTERY_ID START_ISO END_ISO` (include UTC offsets)
+- Compare policies at recorded overnight manual starts in hindsight: `TZ=Europe/Amsterdam bun scripts/evaluate-winter-manual-starts.ts BATTERY_ID FROM_ISO TO_ISO`
+
 ### Daemon Commands
 
 - Run daemon in watch mode: `bun run daemon:dev`

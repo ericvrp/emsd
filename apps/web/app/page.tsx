@@ -2,12 +2,12 @@ import {
   CombinedGraphPage,
   CombinedGraphTypeTabs,
 } from "../components/combined-graph-page";
-import { DaemonOfflineState } from "../components/daemon-offline-state";
 import {
   type SearchParams,
   loadDashboardPageData,
 } from "../components/dashboard-page-data";
 import { DashboardPageFrame } from "../components/dashboard-page-frame";
+import { OfflineAutoRetry } from "../components/offline-auto-retry";
 import { SiteSetupPanel } from "../components/settings-panel";
 import { resolveRelativeDayParam } from "../lib/day-utils";
 import { getHistoryArchive } from "../lib/ems-bridge";
@@ -22,10 +22,6 @@ export default async function HomePage({
   searchParams?: SearchParams;
 }) {
   const dashboardData = await loadDashboardPageData(searchParams);
-
-  if (dashboardData.offline) {
-    return <DaemonOfflineState />;
-  }
 
   const { currentSite, dynamicPriceSnapshot, weatherForecast } = dashboardData;
   const requestedDay = resolveRelativeDayParam(
@@ -43,6 +39,7 @@ export default async function HomePage({
       currentSite={currentSite}
       nav={<CombinedGraphTypeTabs />}
     >
+      {dashboardData.offline ? <OfflineAutoRetry /> : null}
       {currentSite && historyArchive && priceMarkers ? (
         <CombinedGraphPage
           archive={historyArchive}

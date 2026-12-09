@@ -1,5 +1,6 @@
 import {
   BatteryStrategyTriggerKind,
+  DYNAMIC_PRICE_TARGET_PERIOD_MINUTES,
   PRICE_SELECTION_WINDOW_MS,
   findPriceSelections,
   isBatteryStrategyPriceTrigger,
@@ -16,6 +17,178 @@ import type {
 
 const PRICE_TRIGGER_ELIGIBILITY_WINDOW_MS = 30 * 60 * 1000;
 const DELAYED_CHARGE_MAX_SOC_PERCENT = 100;
+
+const AUTOMATIC_ACTION_MAX_DURATION_MS = 2 * 60 * 60_000;
+const AUTOMATIC_ACTION_CONFIRMATION_MS = 2 * 60_000;
+const AUTOMATIC_ACTION_MIN_STALL_MS = 10 * 60_000;
+const AUTOMATIC_ACTION_PROGRESS_PERCENT = 1;
+const PRICE_BUCKET_MS = DYNAMIC_PRICE_TARGET_PERIOD_MINUTES * 60_000;
+
+export function getProjectedEconomicActionKind(
+  item: BatteryStrategyPlanItem,
+): "charge" | "discharge" | null {
+  if (item.targetMethod !== "auto") return null;
+  if (item.triggerKind === BatteryStrategyTriggerKind.ImportShortage)
+    return "charge";
+  if (item.triggerKind === BatteryStrategyTriggerKind.ExportSurplus)
+    return "discharge";
+  return null;
+}
+
+export function getProjectedEconomicActionExpiry(
+  item: BatteryStrategyPlanItem,
+  markerAt: Date,
+  now: Date,
+): Date | null {
+  if (
+    !getProjectedEconomicActionKind(item) ||
+    markerAt.getTime() > now.getTime()
+  )
+    return null;
+  const expiry = getAutomaticActionExpiry({
+    item,
+    now,
+    markerAt,
+    prepHandoffAt: null,
+  });
+  return expiry && expiry.getTime() > now.getTime() ? expiry : null;
+}
+
+export function getAutomaticActionExpiry(input: {
+  item: BatteryStrategyPlanItem;
+  now: Date;
+  markerAt: Date;
+  prepHandoffAt: Date | null;
+}): Date | null {
+  const { item, now, markerAt, prepHandoffAt } = input;
+  const maxEnd = now.getTime() + AUTOMATIC_ACTION_MAX_DURATION_MS;
+  if (isDelayedChargePrepItem(item)) {
+    return prepHandoffAt === null
+      ? null
+      : new Date(Math.min(maxEnd, prepHandoffAt.getTime()));
+  }
+  if (!isBatteryStrategyPriceTrigger(item.triggerKind)) {
+    return null;
+  }
+  return new Date(
+    isDelayedChargingAutoDischargeItem(item)
+      ? maxEnd
+      : Math.min(maxEnd, markerAt.getTime() + PRICE_BUCKET_MS),
+  );
+}
+
+export function getAutomaticActionStopReason(input: {
+  battery: BatteryRecord;
+  item: BatteryStrategyPlanItem | null;
+  now: Date;
+  sample: NormalizedBatteryInfo | null;
+}): string | null {
+  const { battery, item, now, sample } = input;
+  const runtime = battery.strategyRuntime;
+  if (runtime.pendingAutomaticWriteItemId) {
+    return "automatic device write was not committed";
+  }
+  if (!runtime.activeItemId) {
+    return null;
+  }
+  if (!item?.enabled) {
+    return "active plan item was removed or disabled";
+  }
+  if (
+    !isBatteryStrategyPriceTrigger(item.triggerKind) &&
+    !isDelayedChargePrepItem(item)
+  ) {
+    return null;
+  }
+  const expiry = Date.parse(runtime.activeExpiresAt ?? "");
+  if (!Number.isFinite(expiry) || expiry <= now.getTime()) {
+    return "automatic action deadline elapsed or missing";
+  }
+  const startedAt = Date.parse(runtime.activeStartedAt ?? "");
+  if (!Number.isFinite(startedAt)) {
+    return "automatic action start time missing";
+  }
+  if (
+    battery.strategyMode === "manual" &&
+    (battery.manualState === "charging" ||
+      battery.manualState === "discharging") &&
+    !runtime.activeObservedAt &&
+    now.getTime() - startedAt >= AUTOMATIC_ACTION_CONFIRMATION_MS &&
+    sample?.status !== battery.manualState
+  ) {
+    return "automatic action did not produce the requested power direction";
+  }
+  return null;
+}
+
+export function getAutomaticActionProgress(input: {
+  battery: BatteryRecord;
+  item: BatteryStrategyPlanItem;
+  runtime: BatteryStrategyRuntimeRecord;
+  sample: NormalizedBatteryInfo;
+  now: Date;
+}):
+  | { status: "progress"; progressAt: string; socPercent: number }
+  | { status: "stalled" }
+  | null {
+  const { battery, item, runtime, now, sample } = input;
+  if (
+    !isBatteryStrategyPriceTrigger(item.triggerKind) ||
+    battery.strategyMode !== "manual" ||
+    (battery.manualState !== "charging" &&
+      battery.manualState !== "discharging") ||
+    !runtime.activeObservedAt
+  ) {
+    return null;
+  }
+
+  const anchorSoc =
+    runtime.activeProgressSocPercent ?? runtime.activeStartSocPercent;
+  const soc = sample.socPercent;
+  const direction = battery.manualState === "charging" ? 1 : -1;
+  if (
+    typeof soc === "number" &&
+    Number.isFinite(soc) &&
+    soc >= 0 &&
+    soc <= 100 &&
+    (anchorSoc === null ||
+      (soc - anchorSoc) * direction >= AUTOMATIC_ACTION_PROGRESS_PERCENT)
+  ) {
+    return {
+      status: "progress",
+      progressAt: now.toISOString(),
+      socPercent: soc,
+    };
+  }
+
+  // Whole-percent telemetry can legitimately stay flat at low power; allow
+  // twice the nominal time to move one point, with a ten-minute minimum.
+  const powerW = battery.manualPowerW;
+  const capacityWh = sample.capacityWh;
+  const nominalWaitMs =
+    powerW && powerW > 0 && capacityWh && capacityWh > 0
+      ? ((2 * ((capacityWh * AUTOMATIC_ACTION_PROGRESS_PERCENT) / 100)) /
+          powerW) *
+        3_600_000
+      : 0;
+  const lastProgressAt =
+    runtime.activeLastProgressAt ?? runtime.activeObservedAt;
+  if (
+    now.getTime() - Date.parse(lastProgressAt) >=
+    Math.max(AUTOMATIC_ACTION_MIN_STALL_MS, nominalWaitMs)
+  ) {
+    return { status: "stalled" };
+  }
+
+  if (anchorSoc !== null && runtime.activeProgressSocPercent == null) {
+    return {
+      status: "progress",
+      progressAt: lastProgressAt,
+      socPercent: anchorSoc,
+    };
+  }
+  return null;
+}
 
 export function formatDaemonLogTimestamp(date: Date = new Date()): string {
   return `${formatLocalDate(date)} ${formatLocalTime(date)}`;
@@ -39,8 +212,24 @@ export function isItemAlreadyTriggeredToday(input: {
     return false;
   }
 
-  if (!recordedAt) {
-    return new Date(lastTriggeredAt).getTime() >= input.triggerAt.getTime();
+  const lastMarker = new Date(lastTriggeredAt);
+  // Older runtimes used the final millisecond of the local day as a
+  // suppression sentinel. It was never a real price or daily marker.
+  if (
+    lastMarker.getHours() === 23 &&
+    lastMarker.getMinutes() === 59 &&
+    lastMarker.getSeconds() === 59 &&
+    lastMarker.getMilliseconds() === 999
+  ) {
+    return false;
+  }
+  const lastTriggerTime = lastMarker.getTime();
+  const triggerTime = input.triggerAt.getTime();
+
+  // An exact marker match is already handled, even if charging began on
+  // the previous local day. Preserve the local-day check for other entries.
+  if (!recordedAt || lastTriggerTime === triggerTime) {
+    return lastTriggerTime >= triggerTime;
   }
 
   const recordedDate = new Date(recordedAt);
@@ -53,7 +242,7 @@ export function isItemAlreadyTriggeredToday(input: {
     return false;
   }
 
-  return new Date(lastTriggeredAt).getTime() >= input.triggerAt.getTime();
+  return lastTriggerTime >= triggerTime;
 }
 
 export function getStrategyRuntimeTriggerAt(input: {
@@ -140,8 +329,7 @@ export function getScheduledItemCompletion(input: {
     resolvedManualState: runtime.activeResolvedManualState,
     targetMethod: item.targetMethod,
   });
-  const activeTargetSoc =
-    item.targetMethod === "auto" ? runtime.activeTargetSocPercent : null;
+  const activeTargetSoc = runtime.activeTargetSocPercent;
 
   if (!startedAt) {
     return {
@@ -544,39 +732,17 @@ export function getScheduledEndAt(
   return endAt;
 }
 
-export function getSameDayLowerPriorityBuiltInSuppressions(input: {
-  battery: Pick<BatteryRecord, "strategyPlan">;
-  item: BatteryStrategyPlanItem;
-  now: Date;
-}): Record<string, string> {
-  if (input.item.triggerKind !== BatteryStrategyTriggerKind.ImportShortage) {
-    return {};
-  }
+export function getEconomicActionWindowEnd(now: Date): string {
+  return new Date(
+    (Math.floor(now.getTime() / PRICE_BUCKET_MS) + 1) * PRICE_BUCKET_MS,
+  ).toISOString();
+}
 
-  const itemIndex = input.battery.strategyPlan.findIndex(
-    (candidate) => candidate.id === input.item.id,
-  );
-
-  if (itemIndex <= 1) {
-    return {};
-  }
-
-  const endOfDay = new Date(input.now);
-  endOfDay.setHours(23, 59, 59, 999);
-  const suppressedAt = endOfDay.toISOString();
-  const suppressions: Record<string, string> = {};
-
-  for (const candidate of input.battery.strategyPlan.slice(1, itemIndex)) {
-    if (
-      candidate.triggerKind === BatteryStrategyTriggerKind.ExportSurplus ||
-      candidate.triggerKind === BatteryStrategyTriggerKind.DelayedChargePrep ||
-      candidate.triggerKind === BatteryStrategyTriggerKind.DelayedCharging
-    ) {
-      suppressions[candidate.id] = suppressedAt;
-    }
-  }
-
-  return suppressions;
+export function isEconomicActionWindowReserved(
+  runtime: BatteryStrategyRuntimeRecord,
+  now: Date,
+): boolean {
+  return Date.parse(runtime.economicActionWindowUntil ?? "") > now.getTime();
 }
 
 export function needsCompletionTracking(
@@ -584,6 +750,13 @@ export function needsCompletionTracking(
 ): boolean {
   if (item.triggerKind === BatteryStrategyTriggerKind.SolarProductionControl) {
     return false;
+  }
+
+  if (
+    isBatteryStrategyPriceTrigger(item.triggerKind) ||
+    isDelayedChargePrepItem(item)
+  ) {
+    return true;
   }
 
   if (item.targetMethod === "duration" || item.targetMethod === "end-time") {
@@ -701,6 +874,18 @@ export function shouldWaitForObservedStart(
   );
 }
 
+export function hasCurrentPriceInterval(
+  samples: DynamicPriceSampleRecord[],
+  now: Date,
+): boolean {
+  const active = getActiveDynamicPriceSampleAtOrBefore(samples, now);
+  return (
+    active !== null &&
+    Number.isFinite(active.importPrice) &&
+    now.getTime() - Date.parse(active.periodStart) < PRICE_BUCKET_MS
+  );
+}
+
 export function getSolarProductionControlDecision(input: {
   item: BatteryStrategyPlanItem;
   now: Date;
@@ -711,14 +896,19 @@ export function getSolarProductionControlDecision(input: {
   exportPrice: number;
   importPrice: number;
   triggerAt: Date;
+  expiresAt: Date;
 } | null {
   if (
+    !input.item.enabled ||
     input.item.triggerKind !== BatteryStrategyTriggerKind.SolarProductionControl
   ) {
     return null;
   }
 
-  if (input.normalizedImportExportSpread === null) {
+  if (
+    input.normalizedImportExportSpread === null ||
+    !Number.isFinite(input.normalizedImportExportSpread)
+  ) {
     return null;
   }
 
@@ -733,7 +923,12 @@ export function getSolarProductionControlDecision(input: {
 
   const triggerAt = new Date(activeSample.periodStart);
 
-  if (Number.isNaN(triggerAt.getTime())) {
+  const expiresAt = new Date(triggerAt.getTime() + PRICE_BUCKET_MS);
+  if (
+    !Number.isFinite(expiresAt.getTime()) ||
+    expiresAt <= input.now ||
+    !Number.isFinite(activeSample.importPrice)
+  ) {
     return null;
   }
 
@@ -745,6 +940,7 @@ export function getSolarProductionControlDecision(input: {
     exportPrice,
     importPrice: activeSample.importPrice,
     triggerAt,
+    expiresAt,
   };
 }
 

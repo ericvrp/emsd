@@ -74,6 +74,7 @@ export const tibberPricePlugin: DynamicPricePlugin = {
         "content-type": "application/json",
       },
       method: "POST",
+      signal: input.signal ?? null,
     });
 
     if (!response.ok) {
@@ -146,7 +147,7 @@ function selectTibberHome(
     throw new Error("Tibber returned no homes for the current account.");
   }
 
-  const configuredHomeId = getConfiguredTibberHomeId();
+  const configuredHomeId = getConfiguredTibberHomeId() ?? source.homeId?.trim();
 
   if (configuredHomeId) {
     const matched = homes.find((home) => home.id === configuredHomeId);

@@ -87,24 +87,35 @@ class IndevoltBatteryPlugin extends BatteryPlugin {
 
     const manualState = command.manualState ?? "idle";
     const manualPowerW = clampManualPower(command.manualPowerW);
-    const manualTargetSoc = clampTargetSoc(
-      command.manualTargetSoc ??
-        resolveManualTargetSoc({
-          manualState,
-          manualChargeTargetSoc: command.manualChargeTargetSoc,
-          manualDischargeTargetSoc: command.manualDischargeTargetSoc,
-        }) ??
-        getDefaultTargetSoc(manualState, this.battery.minimumDischargePercent),
-      manualState,
-      this.battery.minimumDischargePercent,
+    const { manualTargetSoc } = resolveEffectiveBatteryStrategy(
+      this.battery,
+      command,
     );
 
-    await setIndevoltData(this.battery.ipAddress, 47005, [4]);
-    await setIndevoltData(this.battery.ipAddress, 47015, [
-      encodeManualState(manualState),
-    ]);
-    await setIndevoltData(this.battery.ipAddress, 47016, [manualPowerW]);
-    await setIndevoltData(this.battery.ipAddress, 47017, [manualTargetSoc]);
+    try {
+      await setIndevoltData(this.battery.ipAddress, 47005, [4]);
+      await setIndevoltData(this.battery.ipAddress, 47015, [
+        encodeManualState(manualState),
+      ]);
+      await setIndevoltData(this.battery.ipAddress, 47016, [manualPowerW]);
+      await setIndevoltData(this.battery.ipAddress, 47017, [
+        manualTargetSoc ??
+          getDefaultTargetSoc(
+            manualState,
+            this.battery.minimumDischargePercent,
+          ),
+      ]);
+    } catch (error) {
+      try {
+        await setIndevoltData(this.battery.ipAddress, 47005, [1]);
+      } catch (restoreError) {
+        throw new AggregateError(
+          [error, restoreError],
+          `Indevolt ${this.battery.id}: strategy write and self-consumption recovery failed: ${String(error)}; ${String(restoreError)}`,
+        );
+      }
+      throw error;
+    }
   }
 }
 
@@ -683,13 +694,42 @@ function clampManualPower(value: number | null): number {
   return Math.max(0, Math.min(INDEVOLT_MAX_POWER_W, Math.round(value)));
 }
 
-function clampTargetSoc(
-  value: number,
-  state: BatteryManualState,
-  minimumDischargePercent: number,
-): number {
-  const minimum = state === "discharging" ? minimumDischargePercent : 5;
-  return Math.max(minimum, Math.min(100, Math.round(value)));
+export function resolveEffectiveBatteryStrategy(
+  battery: Pick<BatteryRecord, "plugin" | "minimumDischargePercent">,
+  command: BatteryStrategyCommand,
+): BatteryStrategyCommand {
+  if (
+    battery.plugin !== "indevolt-battery" ||
+    command.strategyMode !== "manual"
+  ) {
+    return command;
+  }
+
+  const manualState = command.manualState ?? "idle";
+  const minimum =
+    manualState === "discharging"
+      ? Math.ceil(battery.minimumDischargePercent)
+      : 5;
+  const requestedSoc =
+    command.manualTargetSoc ??
+    resolveManualTargetSoc({
+      manualState,
+      manualChargeTargetSoc: command.manualChargeTargetSoc,
+      manualDischargeTargetSoc: command.manualDischargeTargetSoc,
+    }) ??
+    getDefaultTargetSoc(manualState, battery.minimumDischargePercent);
+  const targetSoc = Math.min(100, Math.max(minimum, Math.round(requestedSoc)));
+
+  return {
+    ...command,
+    manualTargetSoc: targetSoc,
+    manualChargeTargetSoc:
+      manualState === "charging" ? targetSoc : command.manualChargeTargetSoc,
+    manualDischargeTargetSoc:
+      manualState === "discharging"
+        ? targetSoc
+        : command.manualDischargeTargetSoc,
+  };
 }
 
 function getDefaultTargetSoc(

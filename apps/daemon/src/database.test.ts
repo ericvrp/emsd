@@ -12,6 +12,7 @@ import {
   queueSolarEnergyProviderControlRequest,
   readBatteries,
   readBatteryPowerSamples,
+  readCurrentDynamicPriceSamples,
   readDaemonLogs,
   readDynamicPriceSamples,
   readLatestSolarEnergyProviderControlRequests,
@@ -517,6 +518,57 @@ test("dynamic price samples are stored per 15-minute period and trimmed to 30 da
   rmSync(tempDir, { recursive: true, force: true });
 });
 
+test("live price reads exclude older horizons and reject snapshots after source edits or switches", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "emsd-daemon-test-"));
+  const db = openDaemonDatabase(join(tempDir, "emsd.sqlite"));
+  const now = new Date().toISOString();
+  const next = new Date(Date.now() + 900_000).toISOString();
+  try {
+    db.query(
+      "INSERT INTO sites (id, name, created_at, updated_at) VALUES ('site-1', 'House', ?1, ?1)",
+    ).run(now);
+    db.query(
+      "INSERT INTO price_sources (id, site_id, name, provider, updated_at) VALUES ('source-1', 'site-1', 'Tibber', 'tibber', ?1)",
+    ).run(now);
+    const snapshot = {
+      currency: "EUR",
+      exportDeduction: 0.13,
+      generatedAt: now,
+      points: [{ currency: "EUR", importPrice: 0.25, startsAt: now }],
+      provider: "tibber" as const,
+      providerLabel: "Tibber",
+      siteId: "site-1",
+      sourceId: "source-1",
+      sourceName: "Tibber",
+      sourceUpdatedAt: now,
+    };
+    upsertDynamicPriceSnapshot(db, "site-1", {
+      ...snapshot,
+      points: [
+        ...snapshot.points,
+        { currency: "EUR", importPrice: 0.3, startsAt: next },
+      ],
+    });
+    upsertDynamicPriceSnapshot(db, "site-1", snapshot);
+    expect(readDynamicPriceSamples(db, "site-1")).toHaveLength(2);
+    expect(readCurrentDynamicPriceSamples(db, "site-1")).toMatchObject([
+      { periodStart: now, importPrice: 0.25 },
+    ]);
+
+    db.query(
+      "UPDATE price_sources SET updated_at = ?1 WHERE id = 'source-1'",
+    ).run(next);
+    expect(readCurrentDynamicPriceSamples(db, "site-1")).toEqual([]);
+    db.query(
+      "UPDATE price_sources SET id = 'source-2', updated_at = ?1 WHERE id = 'source-1'",
+    ).run(now);
+    expect(readCurrentDynamicPriceSamples(db, "site-1")).toEqual([]);
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("solar forecast samples use the beginning of the forecast period", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "emsd-daemon-test-"));
   const databasePath = join(tempDir, "emsd.sqlite");
@@ -578,7 +630,7 @@ test("solar forecast samples use the beginning of the forecast period", () => {
   rmSync(tempDir, { recursive: true, force: true });
 });
 
-test("meter and battery samples keep the latest bucket value while solar provider samples store a 15-minute average", () => {
+test("sparse meter and battery samples report no interval power, while solar averaging is unchanged", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "emsd-daemon-test-"));
   const databasePath = join(tempDir, "emsd.sqlite");
   const db = openDaemonDatabase(databasePath);
@@ -660,7 +712,10 @@ test("meter and battery samples keep the latest bucket value while solar provide
       meterId: "meter-1",
       periodStart,
       observedAt: meterObservedAt2,
-      powerW: -390,
+      powerW: null,
+      coveredMs: 0,
+      positiveWh: 0,
+      negativeWh: 0,
     },
   ]);
   expect(batterySamples).toEqual([
@@ -669,7 +724,10 @@ test("meter and battery samples keep the latest bucket value while solar provide
       batteryId: "battery-1",
       periodStart,
       observedAt: batteryObservedAt,
-      powerW: 950,
+      powerW: null,
+      coveredMs: 0,
+      positiveWh: 0,
+      negativeWh: 0,
       socPercent: 62,
     },
   ]);
@@ -684,6 +742,106 @@ test("meter and battery samples keep the latest bucket value while solar provide
   ]);
 
   rmSync(tempDir, { recursive: true, force: true });
+});
+
+test("a brief end-of-quarter spike contributes only its elapsed energy", () => {
+  const db = openDaemonDatabase(":memory:");
+  try {
+    const start = createUtcTimestampDaysAgo(1, 16, 45);
+    const startMs = Date.parse(start);
+    const at = (seconds: number) =>
+      new Date(startMs + seconds * 1000).toISOString();
+    const write = (seconds: number, gridW: number, batteryW: number) => {
+      const common = {
+        siteId: "main-house",
+        observedAt: at(seconds),
+        state: null,
+        productionControlStatus: null,
+      };
+      upsertManagedDeviceTelemetry(db, {
+        ...common,
+        deviceId: "meter-1",
+        kind: "meter",
+        powerW: gridW,
+        capacityWh: null,
+        socPercent: null,
+      });
+      upsertManagedDeviceTelemetry(db, {
+        ...common,
+        deviceId: "battery-1",
+        kind: "battery",
+        powerW: batteryW,
+        capacityWh: 9600,
+        socPercent: 62,
+      });
+    };
+    for (let seconds = 0; seconds < 895; seconds += 5)
+      write(seconds, 400, -600);
+    write(895, 4000, 3000);
+    write(895, 9999, 9999);
+    write(890, 9999, 9999);
+    expect(
+      readManagedDeviceTelemetry(db).find((row) => row.kind === "meter")
+        ?.powerW,
+    ).toBe(4000);
+    write(905, 400, -600);
+
+    const meters = readP1MeterSamples(db, "main-house");
+    const batteries = readBatteryPowerSamples(db, "main-house");
+    expect(meters).toMatchObject([
+      { periodStart: start, coveredMs: 900_000, powerW: 420, positiveWh: 105 },
+      { periodStart: at(900), coveredMs: 5000, powerW: null },
+    ]);
+    expect(batteries[0]).toMatchObject({
+      periodStart: start,
+      observedAt: at(895),
+      coveredMs: 900_000,
+      powerW: -580,
+      socPercent: 62,
+    });
+    expect(batteries[0]?.positiveWh).toBeCloseTo((3000 * 5) / 3600);
+    expect(batteries[0]?.negativeWh).toBeCloseTo((600 * 895) / 3600);
+    expect(batteries[1]).toMatchObject({ coveredMs: 5000, powerW: null });
+    expect(
+      readManagedDeviceTelemetry(db).find((row) => row.kind === "meter")
+        ?.powerW,
+    ).toBe(400);
+  } finally {
+    db.close();
+  }
+});
+
+test("pre-aggregation history keeps its original power and has unknown coverage", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "emsd-interval-migration-"));
+  const path = join(tempDir, "emsd.sqlite");
+  const periodStart = createUtcTimestampDaysAgo(1, 16, 45);
+  const old = new Database(path);
+  try {
+    old.exec(`CREATE TABLE p1_meter_samples (
+      site_id TEXT, meter_id TEXT, period_start TEXT, observed_at TEXT, power_w REAL,
+      PRIMARY KEY (site_id, meter_id, period_start)
+    )`);
+    old
+      .query(
+        "INSERT INTO p1_meter_samples VALUES ('main-house', 'meter', ?1, ?1, 500)",
+      )
+      .run(periodStart);
+  } finally {
+    old.close();
+  }
+
+  const legacyView = new Database(path, { readonly: true });
+  const expected = readP1MeterSamples(legacyView, "main-house");
+  legacyView.close();
+  const upgraded = openDaemonDatabase(path);
+  try {
+    expect(expected).toMatchObject([{ periodStart, powerW: 500 }]);
+    expect(readP1MeterSamples(upgraded, "main-house")).toEqual(expected);
+    expect(expected[0]?.coveredMs).toBeUndefined();
+  } finally {
+    upgraded.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
 
 function createUtcTimestampDaysAgo(

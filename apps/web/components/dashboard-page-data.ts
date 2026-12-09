@@ -21,19 +21,6 @@ export async function loadDashboardPageData(searchParams?: SearchParams) {
   const snapshot = await getLiveStatus();
   const resolvedSearchParams = (await searchParams) ?? {};
 
-  if (!snapshot.daemon.running) {
-    return {
-      currentSite: null,
-      dynamicPriceSnapshot: null,
-      dynamicPriceSnapshotError: null,
-      generatedAt: snapshot.generatedAt,
-      offline: true,
-      resolvedSearchParams,
-      weatherForecast: null,
-      weatherForecastError: null,
-    };
-  }
-
   const currentSite = snapshot.sites[0] ?? null;
   let dynamicPriceSnapshot: Awaited<
     ReturnType<typeof getDynamicPriceSnapshot>
@@ -74,7 +61,7 @@ export async function loadDashboardPageData(searchParams?: SearchParams) {
     dynamicPriceSnapshot,
     dynamicPriceSnapshotError,
     generatedAt: snapshot.generatedAt,
-    offline: false,
+    offline: !snapshot.daemon.running,
     resolvedSearchParams,
     weatherForecast,
     weatherForecastError,

@@ -62,6 +62,36 @@ test("buildExpectedSiteLoadProfile uses exact-slot means without neighboring smo
   );
 });
 
+test("forecast buckets switch weekday weighting at Amsterdam midnight before UTC midnight", () => {
+  const prior = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Amsterdam";
+    const mondayEvening = new Date("2026-04-20T23:45:00");
+    const tuesdayMorning = new Date("2026-04-21T00:00:00");
+    const profile = buildExpectedSiteLoadProfile(
+      [
+        { periodStart: "2026-04-13T23:45:00+02:00", value: 300 },
+        { periodStart: "2026-04-14T23:45:00+02:00", value: 900 },
+        { periodStart: "2026-04-13T00:00:00+02:00", value: 300 },
+        { periodStart: "2026-04-14T00:00:00+02:00", value: 900 },
+        { periodStart: tuesdayMorning.toISOString(), value: 20_000 },
+      ],
+      mondayEvening,
+    );
+
+    expect(mondayEvening.getUTCDay()).toBe(tuesdayMorning.getUTCDay());
+    expect(resolveExpectedSiteLoadW(mondayEvening, profile)).toBe(500);
+    expect(resolveExpectedSiteLoadW(tuesdayMorning, profile)).toBe(700);
+    expect(
+      resolveExpectedSiteLoadW(new Date("2026-04-22T00:00:00"), profile),
+    ).toBe(600);
+    expect(profile.historicalPeriodsUsed).toBe(4);
+  } finally {
+    if (prior === undefined) delete process.env.TZ;
+    else process.env.TZ = prior;
+  }
+});
+
 test("fillSiteLoadSeriesForLocalDay keeps actual samples and fills missing periods with null", () => {
   const filled = fillSiteLoadSeriesForLocalDay({
     dayKey: "2026-04-15",
@@ -165,4 +195,30 @@ test("buildHouseLoadHistorySeries uses signed battery power instead of SoC movem
       value: 100,
     },
   ]);
+});
+
+test("local day grids include all elapsed buckets on Amsterdam DST transitions", () => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Amsterdam";
+    const spring = fillSiteLoadSeriesForLocalDay({
+      dayKey: "2026-03-29",
+      points: [],
+    });
+    const autumn = fillSiteLoadSeriesForLocalDay({
+      dayKey: "2026-10-25",
+      points: [],
+    });
+    expect(spring).toHaveLength(92);
+    expect(autumn).toHaveLength(100);
+    expect(
+      autumn.filter((point) => new Date(point.periodStart).getHours() === 2),
+    ).toHaveLength(8);
+  } finally {
+    if (previous === undefined) {
+      delete process.env.TZ;
+    } else {
+      process.env.TZ = previous;
+    }
+  }
 });

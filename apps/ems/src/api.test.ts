@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type BatteryStrategyCommandStatus,
   type DashboardSnapshot,
   type HistoryArchive,
-  getDaemonLockPath,
 } from "@emsd/core";
 import {
   BatteryStrategyTriggerKind,
@@ -13,6 +13,7 @@ import {
   applySolarSeriesSmoothing,
   buildPredictedSolarGenerationSeries,
 } from "@emsd/core";
+import { processBatteryStrategyCommands } from "../../daemon/src/battery-strategy-commands";
 import {
   openDaemonDatabase,
   readBatteryStrategyHistory,
@@ -61,6 +62,15 @@ function createTempDatabase(): string {
   db.close();
 
   return databasePath;
+}
+
+async function processQueuedNowMode(databasePath: string): Promise<void> {
+  const db = openDaemonDatabase(databasePath);
+  try {
+    await processBatteryStrategyCommands(db);
+  } finally {
+    db.close();
+  }
 }
 
 test("api snapshot returns managed devices with telemetry", async () => {
@@ -211,37 +221,33 @@ test("solar-energy-provider-set-production-enabled queues a control request", as
     "home",
   );
 
-  try {
-    const queued = await runApiAction(
-      "solar-energy-provider-set-production-enabled",
-      {
-        enabled: true,
-        id: "solar-1",
-        siteId: "home",
-      },
-    );
-    const db = openDaemonDatabase();
+  const queued = await runApiAction(
+    "solar-energy-provider-set-production-enabled",
+    {
+      enabled: true,
+      id: "solar-1",
+      siteId: "home",
+    },
+  );
+  const db = openDaemonDatabase();
 
-    try {
-      expect(queued).toMatchObject({
+  try {
+    expect(queued).toMatchObject({
+      providerId: "solar-1",
+      requestedEnabled: true,
+      siteId: "home",
+      status: "pending",
+    });
+    expect(readPendingSolarEnergyProviderControlRequests(db)).toMatchObject([
+      {
         providerId: "solar-1",
         requestedEnabled: true,
         siteId: "home",
         status: "pending",
-      });
-      expect(readPendingSolarEnergyProviderControlRequests(db)).toMatchObject([
-        {
-          providerId: "solar-1",
-          requestedEnabled: true,
-          siteId: "home",
-          status: "pending",
-        },
-      ]);
-    } finally {
-      db.close();
-    }
+      },
+    ]);
   } finally {
-    rmSync(getDaemonLockPath(), { force: true });
+    db.close();
   }
 });
 
@@ -497,7 +503,8 @@ test("api history archive returns stored battery, price, and forecast data", asy
     expect(archive.siteId).toBe("home");
     expect(archive.batteryPowerSamples).toHaveLength(1);
     expect(archive.batteryPowerSamples[0]).toMatchObject({
-      powerW: -950,
+      powerW: null,
+      coveredMs: 0,
       socPercent: 62,
     });
     expect(archive.batteryStrategyHistory).toHaveLength(1);
@@ -553,7 +560,7 @@ test("house-strategy-set persists manual target method metadata", async () => {
     databasePath,
   );
 
-  await runApiAction("house-strategy-set", {
+  const queued = (await runApiAction("house-strategy-set", {
     manualChargeTargetSoc: 100,
     manualDischargeTargetSoc: 10,
     manualModeActive: true,
@@ -565,7 +572,19 @@ test("house-strategy-set persists manual target method metadata", async () => {
     targetDurationMinutes: 6,
     targetEndTime: null,
     targetMethod: "duration",
-  });
+  })) as BatteryStrategyCommandStatus[];
+  expect(queued).toMatchObject([{ batteryId: "battery-1", status: "pending" }]);
+  expect(getBattery("battery-1", "home", databasePath)?.manualModeActive).toBe(
+    false,
+  );
+  await processQueuedNowMode(databasePath);
+
+  expect(
+    await runApiAction("house-strategy-command-status", {
+      siteId: "home",
+      ids: queued.map((command) => command.id),
+    }),
+  ).toMatchObject([{ batteryId: "battery-1", status: "applied" }]);
 
   const updated = getBattery("battery-1", "home", databasePath);
 
@@ -599,6 +618,249 @@ test("house-strategy-set persists manual target method metadata", async () => {
   } finally {
     db.close();
   }
+});
+
+function createNowModeTestBattery(databasePath: string): void {
+  createSite(
+    { id: "home", location: "52.36, 4.90", name: "Home" },
+    databasePath,
+  );
+  createBattery(
+    {
+      connected: true,
+      enabled: true,
+      id: "battery-1",
+      ipAddress: "192.0.2.1",
+      minimumDischargePercent: 10,
+      model: "indevolt-battery",
+      name: "Battery",
+      plugin: "indevolt-battery",
+      status: "idle",
+    },
+    "home",
+    databasePath,
+  );
+}
+
+test("Now Mode reports rejected device writes without persisting the requested strategy", async () => {
+  const databasePath = createTempDatabase();
+  createNowModeTestBattery(databasePath);
+  const initial = getBattery("battery-1", "home", databasePath);
+
+  const writes: number[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const command = JSON.parse(
+      new URL(String(input)).searchParams.get("config") ?? "null",
+    );
+    writes.push(command.t);
+    return Response.json({ result: command.t !== 47017 });
+  }) as typeof fetch;
+
+  const queued = (await runApiAction("house-strategy-set", {
+    siteId: "home",
+    strategyMode: "manual",
+    manualModeActive: true,
+    manualState: "charging",
+    manualChargeTargetSoc: 80,
+    manualTargetSoc: 80,
+  })) as BatteryStrategyCommandStatus[];
+  expect(queued).toMatchObject([{ status: "pending" }]);
+  expect(writes).toEqual([]);
+
+  await processQueuedNowMode(databasePath);
+
+  expect(writes).toContain(47017);
+  expect(writes.at(-1)).toBe(47005);
+  expect(
+    await runApiAction("house-strategy-command-status", {
+      siteId: "home",
+      ids: queued.map((command) => command.id),
+    }),
+  ).toMatchObject([
+    { status: "failed", message: expect.stringContaining("was rejected") },
+  ]);
+  expect(getBattery("battery-1", "home", databasePath)).toMatchObject({
+    strategyMode: initial?.strategyMode,
+    manualModeActive: false,
+    manualState: initial?.manualState,
+    manualTargetSoc: initial?.manualTargetSoc,
+    strategyRuntime: initial?.strategyRuntime,
+  });
+
+  const db = openDaemonDatabase(databasePath);
+  try {
+    expect(
+      readBatteryStrategyHistory(db, "home").every(
+        (entry) => entry.source !== "manual",
+      ),
+    ).toBe(true);
+  } finally {
+    db.close();
+  }
+});
+
+test("a strategy plan save cancels an in-flight Now Mode command before it can commit", async () => {
+  const databasePath = createTempDatabase();
+  createNowModeTestBattery(databasePath);
+  const initial = getBattery("battery-1", "home", databasePath);
+  if (!initial) throw new Error("Missing test battery");
+  const writes: Array<{ t: number; v: number[] }> = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const command = JSON.parse(
+      new URL(String(input)).searchParams.get("config") ?? "null",
+    );
+    writes.push(command);
+    if (command.t === 47017) {
+      await runApiAction("house-strategy-plan-set", {
+        siteId: "home",
+        strategyPlan: initial.strategyPlan,
+      });
+    }
+    return Response.json({ result: true });
+  }) as typeof fetch;
+
+  const commands = (await runApiAction("house-strategy-set", {
+    siteId: "home",
+    manualModeActive: true,
+    strategyMode: "manual",
+    manualState: "charging",
+    manualTargetSoc: 80,
+  })) as BatteryStrategyCommandStatus[];
+  await processQueuedNowMode(databasePath);
+
+  expect(writes.at(-1)).toMatchObject({ t: 47005, v: [1] });
+  expect(
+    await runApiAction("house-strategy-command-status", {
+      siteId: "home",
+      ids: commands.map((command) => command.id),
+    }),
+  ).toMatchObject([
+    {
+      status: "failed",
+      message: expect.stringContaining("strategy plan save"),
+    },
+  ]);
+  expect(getBattery("battery-1", "home", databasePath)?.manualModeActive).toBe(
+    false,
+  );
+});
+
+test("Now Mode never writes to a battery disabled before command execution", async () => {
+  const databasePath = createTempDatabase();
+  createNowModeTestBattery(databasePath);
+  let writes = 0;
+  globalThis.fetch = (async () => {
+    writes += 1;
+    return Response.json({ result: true });
+  }) as unknown as typeof fetch;
+
+  const request = {
+    siteId: "home",
+    manualModeActive: true,
+    strategyMode: "manual",
+    manualState: "idle",
+  };
+  const pending = (await runApiAction(
+    "house-strategy-set",
+    request,
+  )) as BatteryStrategyCommandStatus[];
+  expect(pending).toMatchObject([{ status: "pending" }]);
+  await runApiAction("battery-set-enabled", {
+    id: "battery-1",
+    siteId: "home",
+    enabled: false,
+  });
+  await processQueuedNowMode(databasePath);
+  const rejected = await runApiAction("house-strategy-set", request);
+
+  expect(writes).toBe(0);
+  expect(rejected).toMatchObject([
+    { status: "failed", message: expect.stringContaining("disabled") },
+  ]);
+  expect(
+    await runApiAction("house-strategy-command-status", {
+      siteId: "home",
+      ids: pending.map((command) => command.id),
+    }),
+  ).toMatchObject([
+    { status: "failed", message: expect.stringContaining("disabled") },
+  ]);
+});
+
+test("the daemon rejects a queued Now Mode command past its saved deadline", async () => {
+  const databasePath = createTempDatabase();
+  createNowModeTestBattery(databasePath);
+  const commands = (await runApiAction("house-strategy-set", {
+    siteId: "home",
+    manualModeActive: true,
+    strategyMode: "manual",
+    manualState: "idle",
+    targetMethod: "end-time",
+    targetEndTime: "18:00",
+  })) as BatteryStrategyCommandStatus[];
+  const db = openDaemonDatabase(databasePath);
+  try {
+    db.query(`UPDATE battery_strategy_commands
+      SET intent_json = json_set(intent_json, '$.expiresAt', ?1)
+      WHERE id = ?2`).run("2000-01-01T18:00:00.000Z", commands[0]?.id ?? -1);
+  } finally {
+    db.close();
+  }
+
+  let writes = 0;
+  globalThis.fetch = (async () => {
+    writes += 1;
+    return Response.json({ result: true });
+  }) as unknown as typeof fetch;
+  await processQueuedNowMode(databasePath);
+  expect(writes).toBe(0);
+  expect(
+    await runApiAction("house-strategy-command-status", {
+      siteId: "home",
+      ids: commands.map((command) => command.id),
+    }),
+  ).toMatchObject([
+    { status: "failed", message: expect.stringContaining("end time") },
+  ]);
+});
+
+test("the daemon recovers an interrupted Now Mode write even after the battery was disabled", async () => {
+  const databasePath = createTempDatabase();
+  createNowModeTestBattery(databasePath);
+  const commands = (await runApiAction("house-strategy-set", {
+    siteId: "home",
+    manualModeActive: true,
+    strategyMode: "manual",
+    manualState: "charging",
+    manualTargetSoc: 80,
+  })) as BatteryStrategyCommandStatus[];
+  const db = openDaemonDatabase(databasePath);
+  try {
+    db.query(
+      "UPDATE battery_strategy_commands SET status = 'running', recovery_required = 1 WHERE id = ?1",
+    ).run(commands[0]?.id ?? -1);
+    db.exec("UPDATE batteries SET enabled = 0");
+  } finally {
+    db.close();
+  }
+
+  const writes: unknown[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    writes.push(
+      JSON.parse(new URL(String(input)).searchParams.get("config") ?? "null"),
+    );
+    return Response.json({ result: true });
+  }) as typeof fetch;
+  await processQueuedNowMode(databasePath);
+  expect(writes).toEqual([{ f: 16, t: 47005, v: [1] }]);
+  expect(
+    await runApiAction("house-strategy-command-status", {
+      siteId: "home",
+      ids: commands.map((command) => command.id),
+    }),
+  ).toMatchObject([
+    { status: "failed", message: expect.stringContaining("interrupted") },
+  ]);
 });
 
 test("house-strategy-set supports auto manual discharge targets", async () => {
@@ -652,6 +914,7 @@ test("house-strategy-set supports auto manual discharge targets", async () => {
     targetEndTime: null,
     targetMethod: "auto",
   });
+  await processQueuedNowMode(databasePath);
 
   const updated = getBattery("battery-1", "home", databasePath);
 
@@ -725,6 +988,7 @@ test("house-strategy-set preserves manual target metadata for self-consumption",
     targetEndTime: null,
     targetMethod: "duration",
   });
+  await processQueuedNowMode(databasePath);
 
   const updated = getBattery("battery-1", "home", databasePath);
 
@@ -798,6 +1062,7 @@ test("house-strategy-set preserves manual target metadata for idle", async () =>
     targetEndTime: "13:30",
     targetMethod: "end-time",
   });
+  await processQueuedNowMode(databasePath);
 
   const updated = getBattery("battery-1", "home", databasePath);
 
@@ -1133,6 +1398,7 @@ test("house-strategy-plan-set restores automatic fallback after manual idle over
     strategyMode: "manual",
     targetMethod: "soc",
   });
+  await processQueuedNowMode(databasePath);
 
   const manual = getBattery("battery-1", "home", databasePath);
 

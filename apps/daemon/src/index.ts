@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   type BatteryRecord,
   type BatteryStrategyPlanItem,
@@ -29,7 +30,10 @@ import {
   resolveBatteryStrategyFromPlanItem,
   resolveEstimatedManualState,
 } from "@emsd/core";
-import { createBatteryPlugin } from "../../ems/src/battery-plugins";
+import {
+  createBatteryPlugin,
+  resolveEffectiveBatteryStrategy,
+} from "../../ems/src/battery-plugins";
 import { fetchMeterTelemetry } from "../../ems/src/discover";
 import { getDynamicPriceSnapshot } from "../../ems/src/plugins/price";
 import {
@@ -37,20 +41,22 @@ import {
   setSolarEnergyProviderProductionEnabled,
 } from "../../ems/src/plugins/solar-energy-provider";
 import { getWeatherForecast } from "../../ems/src/plugins/solar-forecast";
+import { processBatteryStrategyCommands } from "./battery-strategy-commands";
+import { CLOUD_REQUEST_TIMEOUT_MS, runCloudRequest } from "./cloud-request";
 import { formatDaemonHelpText, parseDaemonOptions } from "./daemon-options";
 import {
+  DAEMON_LOG_PRUNE_BATCH_SIZE,
   completeSolarEnergyProviderControlRequest,
   insertDaemonLog,
   markSolarEnergyProviderControlRequestRunning,
   openDaemonDatabase,
-  queueSolarEnergyProviderControlRequest,
+  pruneDaemonLogs,
   readBatteries,
   readBatteryById,
   readBatteryPowerSamples,
-  readDynamicPriceSamples,
+  readCurrentDynamicPriceSamples,
   readDynamicPriceSnapshot,
   readDynamicPriceSources,
-  readLatestSolarEnergyProviderControlRequests,
   readManagedDeviceTelemetry,
   readMeters,
   readP1MeterSamples,
@@ -70,12 +76,22 @@ import {
   upsertWeatherForecast,
 } from "./database";
 import {
+  prepareEconomicBatteryAction,
+  replayEconomicBatteryAction,
   estimateDynamicPriceTarget,
-  estimateImportShortageDynamicTarget,
   formatImportShortageDynamicTargetForLog,
   resolveCurrentExpectedSolarSurplus,
 } from "./dynamic-price-target";
-import { resolveEffectiveSolarProductionControlStatus } from "./solar-production-control";
+import {
+  hasRecentEconomicShadowDecision,
+  recordEconomicDecision,
+} from "./economic-decision-log";
+import { ReplayArchive } from "./replay-archive";
+import { RepeatedDaemonLogs } from "./repeated-logs";
+import {
+  clearSolarCurtailment,
+  reconcileSolarProductionControl,
+} from "./solar-production-control";
 import {
   formatAutomaticStrategyAppliedSummary,
   formatFallbackStrategyRestoreSummary,
@@ -88,15 +104,21 @@ import {
   describeStrategyPlanItem,
   formatDaemonLogTimestamp,
   formatScheduledItemCompletion,
+  getAutomaticActionExpiry,
+  getAutomaticActionProgress,
+  getAutomaticActionStopReason,
   getDaemonTimeZoneLabel,
   getDelayedChargePrepSkipReason,
   getNextStrategyTriggerAt,
-  getSameDayLowerPriorityBuiltInSuppressions,
+  getEconomicActionWindowEnd,
   getScheduledItemCompletion,
-  getSolarProductionControlDecision,
+  getProjectedEconomicActionKind,
+  getProjectedEconomicActionExpiry,
   getStrategyRuntimeTriggerAt,
   getStrategyTriggerAt,
+  hasCurrentPriceInterval,
   isDelayedChargePrepItem,
+  isEconomicActionWindowReserved,
   isItemAlreadyTriggeredToday,
   needsCompletionTracking,
   shouldMarkScheduledItemObserved,
@@ -110,12 +132,15 @@ import {
 
 const lockPath = getDaemonLockPath();
 const POLL_INTERVAL_MS = 5_000;
+const LOG_PRUNE_INTERVAL_MS = 60_000;
+const LOG_PRUNE_BACKLOG_INTERVAL_MS = 1_000;
 const FORECAST_REFRESH_INTERVAL_MS = 15 * 60 * 1_000;
 const DYNAMIC_PRICE_REFRESH_INTERVAL_MS = 15 * 60 * 1_000;
 const FORECAST_HOURS = 48;
 const FORECAST_PERIOD_MINUTES = 15;
 
 let daemonLogDb: Database | null = null;
+let repeatedLogs = new RepeatedDaemonLogs(writeDaemonLog);
 
 class DaemonStartupError extends Error {}
 
@@ -155,7 +180,15 @@ function acquireDaemonLock(): void {
   }
 }
 
-function main(): void {
+export function main({
+  cloudRequestTimeoutMs = CLOUD_REQUEST_TIMEOUT_MS,
+  pollIntervalMs = POLL_INTERVAL_MS,
+  logRepeatIntervalMs,
+}: {
+  cloudRequestTimeoutMs?: number;
+  pollIntervalMs?: number;
+  logRepeatIntervalMs?: number;
+} = {}): void {
   const parsedOptions = parseDaemonOptions(process.argv.slice(2));
 
   if (parsedOptions === null) {
@@ -170,11 +203,96 @@ function main(): void {
 
   const db = openDaemonDatabase();
   daemonLogDb = db;
+  const replayArchive = new ReplayArchive(
+    join(dirname(getDatabasePath()), "replay"),
+  );
+  let archivedQuarter: string | null = null;
+  let seededMonth: string | null = null;
+
+  function recordReplayRevision(
+    kind: "prices" | "weather",
+    siteId: string,
+    snapshot: DynamicPriceSnapshotRecord | WeatherForecastRecord,
+  ): void {
+    const now = new Date();
+    try {
+      replayArchive.record(
+        kind,
+        JSON.stringify([siteId, snapshot.generatedAt]),
+        now,
+        { siteId, snapshot },
+      );
+    } catch (error) {
+      logError(`replay archive revision failed: ${String(error)}`);
+    }
+  }
+
+  function archiveQuarter(now: Date): void {
+    const quarterMs = 15 * 60_000;
+    const quarter = new Date(Math.floor(now.getTime() / quarterMs) * quarterMs);
+    const stamp = quarter.toISOString();
+    if (archivedQuarter === stamp) return;
+    try {
+      const month = stamp.slice(0, 7);
+      if (seededMonth !== month) {
+        for (const site of readSites(db)) {
+          const weather = readWeatherForecast(db, site.id);
+          const prices = readDynamicPriceSnapshot(db, site.id);
+          if (weather) recordReplayRevision("weather", site.id, weather);
+          if (prices) recordReplayRevision("prices", site.id, prices);
+        }
+        seededMonth = month;
+      }
+      const previous = new Date(quarter.getTime() - quarterMs).toISOString();
+      const readInterval = (
+        table:
+          | "p1_meter_samples"
+          | "battery_power_samples"
+          | "solar_energy_provider_samples",
+      ) =>
+        db
+          .query(`SELECT * FROM ${table} WHERE period_start = ?1`)
+          .all(previous);
+      replayArchive.record("quarter", stamp, now, {
+        version: 1,
+        quarterStart: stamp,
+        sites: readSites(db),
+        batteries: readBatteries(db),
+        meters: readMeters(db),
+        solarProviders: readSolarEnergyProviders(db),
+        telemetry: readManagedDeviceTelemetry(db),
+        priceSources: readDynamicPriceSources(db).map(
+          ({ id, siteId, provider, exportDeduction, updatedAt }) => ({
+            id,
+            siteId,
+            provider,
+            exportDeduction,
+            updatedAt,
+          }),
+        ),
+        completedInterval: {
+          periodStart: previous,
+          meter: readInterval("p1_meter_samples"),
+          battery: readInterval("battery_power_samples"),
+          solar: readInterval("solar_energy_provider_samples"),
+        },
+      });
+      archivedQuarter = stamp;
+    } catch (error) {
+      logError(`replay archive quarter failed: ${String(error)}`);
+    }
+  }
+  repeatedLogs = new RepeatedDaemonLogs(writeDaemonLog, logRepeatIntervalMs);
   const batteries = readBatteries(db);
   const meters = readMeters(db);
   const solarEnergyProviders = readSolarEnergyProviders(db);
 
   logInfo(`========== ${EMSD_NAME} daemon is starting ==========`);
+  if (options.shadowEconomics) {
+    logInfo(
+      "Economic shadow collection enabled for Import shortage and Export surplus.",
+    );
+  }
   // logInfo(`SQLite database: ${getDatabasePath()}`);
   // logInfo(`Connected batteries: ${batteries.length}`);
   // logInfo(`Connected meters: ${meters.length}`);
@@ -235,20 +353,31 @@ function main(): void {
       const dynamicPriceSources = readDynamicPriceSources(db);
       const weatherSources = readWeatherForecastSources(db);
 
-      await refreshWeatherForecasts(
-        db,
-        sites,
-        weatherSources,
-        options.verbose,
-        forceRefresh,
-      );
-      await refreshDynamicPrices(
-        db,
-        sites,
-        dynamicPriceSources,
-        options.verbose,
-        forceRefresh,
-      );
+      const results = await Promise.allSettled([
+        refreshWeatherForecasts(
+          db,
+          sites,
+          weatherSources,
+          options.verbose,
+          cloudRequestTimeoutMs,
+          forceRefresh,
+          recordReplayRevision,
+        ),
+        refreshDynamicPrices(
+          db,
+          sites,
+          dynamicPriceSources,
+          options.verbose,
+          cloudRequestTimeoutMs,
+          forceRefresh,
+          recordReplayRevision,
+        ),
+      ]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          logError(`cloud refresh failed: ${String(result.reason)}`);
+        }
+      }
     } finally {
       refreshInFlight = false;
     }
@@ -262,10 +391,13 @@ function main(): void {
     pollInFlight = true;
 
     try {
+      const blockedBatteries = await processBatteryStrategyCommands(db);
       await processPendingSolarEnergyProviderControlRequests(
         db,
         options.verbose,
       );
+
+      await reconcileSolarProductionControl(db, { logError });
 
       const polledBatteries = readBatteries(db);
       const polledMeters = readMeters(db);
@@ -274,24 +406,51 @@ function main(): void {
 
       observeBatteryControlChanges(polledBatteries, pollStartedAt);
 
-      await refreshSiteData();
-
-      await Promise.all([
-        ...polledBatteries.map(async (battery) => {
-          const sample = await createBatteryPlugin(battery)
+      const results = await Promise.allSettled([
+        ...polledBatteries.map(async (polledBattery) => {
+          const sample = await createBatteryPlugin(polledBattery)
             .getNormalizedInfo()
             .catch((error: unknown) => {
               logError(
-                `battery telemetry poll failed for ${battery.id} at ${battery.ipAddress}: ${error instanceof Error ? error.message : String(error)}`,
+                `battery telemetry poll failed for ${polledBattery.id} at ${polledBattery.ipAddress}: ${error instanceof Error ? error.message : String(error)}`,
               );
               return null;
             });
 
-          if (!sample) {
+          const battery = readBatteryById(
+            db,
+            polledBattery.siteId,
+            polledBattery.id,
+          );
+          if (!battery) {
             return;
           }
 
-          if (shouldMarkManualModeStarted(battery, sample)) {
+          const canControl = !blockedBatteries.has(battery.id);
+          if (canControl && !battery.manualModeActive) {
+            const stopReason = !battery.enabled
+              ? "battery was disabled"
+              : getAutomaticActionStopReason({
+                  battery,
+                  item: getActiveStrategyPlanItem(battery),
+                  now: new Date(),
+                  sample,
+                });
+            const itemId =
+              battery.strategyRuntime.pendingAutomaticWriteItemId ??
+              battery.strategyRuntime.activeItemId;
+            if (stopReason && itemId) {
+              await stopAutomaticAction(db, battery, itemId, stopReason);
+              return;
+            }
+          }
+
+          if (
+            canControl &&
+            battery.enabled &&
+            sample &&
+            shouldMarkManualModeStarted(battery, sample)
+          ) {
             updateBatteryManualModeStarted(db, {
               batteryId: battery.id,
               siteId: battery.siteId,
@@ -299,7 +458,12 @@ function main(): void {
             });
           }
 
-          if (shouldRestoreDefaultStrategy(battery, sample, pollStartedAt)) {
+          if (
+            canControl &&
+            battery.manualModeActive &&
+            (!battery.enabled ||
+              shouldRestoreDefaultStrategy(battery, sample, new Date()))
+          ) {
             const fallbackItem = getFallbackStrategyPlanItem(battery);
             const fallbackStrategy = resolveBatteryStrategyFromPlanItem({
               item: fallbackItem,
@@ -342,6 +506,39 @@ function main(): void {
               });
           }
 
+          if (!sample) {
+            const activeItem = getActiveStrategyPlanItem(battery);
+            if (
+              canControl &&
+              battery.enabled &&
+              !battery.manualModeActive &&
+              battery.strategyMode === "manual" &&
+              activeItem &&
+              getEconomicActionKind(activeItem, battery.manualState)
+            ) {
+              const revision = getEconomicInputRevision(
+                db,
+                battery.siteId,
+                readCurrentDynamicPriceSamples(db, battery.siteId),
+                resolveNormalizedImportExportSpread(
+                  readDynamicPriceSources(db),
+                  battery.siteId,
+                ),
+              );
+              if (
+                revision !== battery.strategyRuntime.activeEconomicInputRevision
+              ) {
+                await stopAutomaticAction(
+                  db,
+                  battery,
+                  activeItem.id,
+                  "updated data cannot be validated without fresh telemetry",
+                );
+              }
+            }
+            return;
+          }
+
           const scheduledBattery =
             readBatteryById(db, battery.siteId, battery.id) ?? battery;
           const scheduledSample =
@@ -357,29 +554,35 @@ function main(): void {
                 }
               : sample;
 
-          if (!scheduledBattery.manualModeActive) {
-            await runIndependentSolarProductionControlStrategy(
-              db,
-              scheduledBattery,
-              new Date(),
-              options.verbose,
-            );
-          } else {
-            logVerbose(
-              options.verbose,
-              `skipping independent solar production control for ${scheduledBattery.id} because manual mode is active`,
-            );
-          }
-
-          if (!scheduledBattery.manualModeActive) {
+          if (
+            canControl &&
+            scheduledBattery.enabled &&
+            !scheduledBattery.manualModeActive
+          ) {
+            if (options.shadowEconomics) {
+              await runScheduledStrategy(
+                db,
+                scheduledBattery,
+                scheduledSample,
+                pollStartedAt,
+                new Date(),
+                options.verbose,
+                "shadow",
+              ).catch((error: unknown) => {
+                logError(
+                  `economic shadow collection failed for ${scheduledBattery.id}: ${error instanceof Error ? error.message : String(error)}`,
+                );
+              });
+            }
             await runScheduledStrategy(
               db,
               scheduledBattery,
               scheduledSample,
+              pollStartedAt,
               new Date(),
               options.verbose,
             );
-          } else {
+          } else if (scheduledBattery.manualModeActive) {
             logVerbose(
               options.verbose,
               `skipping scheduled strategy for ${scheduledBattery.id} because manual mode is active`,
@@ -460,6 +663,12 @@ function main(): void {
           } satisfies ManagedDeviceTelemetryRecord);
         }),
       ]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          logError(`telemetry task failed: ${String(result.reason)}`);
+        }
+      }
+      archiveQuarter(new Date());
     } catch (error) {
       logError(
         `telemetry poll failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -480,8 +689,9 @@ function main(): void {
   //   console.log(`[${new Date().toISOString()}] daemon heartbeat`);
   // }, 60_000);
   const poller = setInterval(() => {
+    repeatedLogs.flush();
     void pollTelemetry();
-  }, POLL_INTERVAL_MS);
+  }, pollIntervalMs);
   const forecastPoller = setInterval(() => {
     void refreshSiteData();
   }, FORECAST_REFRESH_INTERVAL_MS);
@@ -489,11 +699,28 @@ function main(): void {
     void refreshSiteData();
   }, DYNAMIC_PRICE_REFRESH_INTERVAL_MS);
 
+  let logPruneTimer = setTimeout(pruneDiagnosticLogs, 0);
+  function pruneDiagnosticLogs(): void {
+    let delay = LOG_PRUNE_INTERVAL_MS;
+    try {
+      if (pruneDaemonLogs(db) === DAEMON_LOG_PRUNE_BATCH_SIZE) {
+        delay = LOG_PRUNE_BACKLOG_INTERVAL_MS;
+      }
+    } catch (error) {
+      logError(
+        `diagnostic log pruning failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    logPruneTimer = setTimeout(pruneDiagnosticLogs, delay);
+  }
+
   function shutdown(signal: string): void {
     // clearInterval(heartbeat);
     clearInterval(poller);
     clearInterval(forecastPoller);
     clearInterval(pricePoller);
+    clearTimeout(logPruneTimer);
+    replayArchive.close();
     db.close();
     rmSync(lockPath, { force: true });
     logInfo(`${EMSD_NAME} daemon stopped after ${signal}.`);
@@ -545,13 +772,21 @@ async function processPendingSolarEnergyProviderControlRequests(
       provider,
       request.requestedEnabled,
     )
-      .then(() => {
-        completeSolarEnergyProviderControlRequest(db, {
-          message: null,
-          requestId: request.id,
-          status: "completed",
-          updatedAt: new Date().toISOString(),
-        });
+      .then((result) => {
+        if (result?.productionControlStatus !== targetState) {
+          throw new Error(
+            `Provider did not confirm production was ${targetState}.`,
+          );
+        }
+        db.transaction(() => {
+          completeSolarEnergyProviderControlRequest(db, {
+            message: null,
+            requestId: request.id,
+            status: "completed",
+            updatedAt: new Date().toISOString(),
+          });
+          clearSolarCurtailment(db, request.siteId, request.providerId);
+        })();
       })
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
@@ -574,7 +809,13 @@ async function refreshWeatherForecasts(
   sites: SiteRecord[],
   weatherSources: WeatherForecastSourceRecord[],
   verbose: boolean,
-  forceRefresh = false,
+  timeoutMs: number,
+  forceRefresh: boolean,
+  recordRevision: (
+    kind: "weather",
+    siteId: string,
+    snapshot: WeatherForecastRecord,
+  ) => void,
 ): Promise<void> {
   for (const site of sites) {
     const cachedForecast = readWeatherForecast(db, site.id);
@@ -590,14 +831,18 @@ async function refreshWeatherForecasts(
       weatherSources.find((entry) => entry.siteId === site.id) ?? null;
 
     try {
-      const forecast = await getWeatherForecast({
-        hours: FORECAST_HOURS,
-        periodMinutes: FORECAST_PERIOD_MINUTES,
-        site,
-        source,
-      });
+      const forecast = await runCloudRequest(timeoutMs, (signal) =>
+        getWeatherForecast({
+          hours: FORECAST_HOURS,
+          periodMinutes: FORECAST_PERIOD_MINUTES,
+          signal,
+          site,
+          source,
+        }),
+      );
 
       upsertWeatherForecast(db, site.id, forecast);
+      recordRevision("weather", site.id, forecast);
       logVerbose(verbose, `refreshed solar forecast for ${site.id}`);
     } catch (error) {
       logError(
@@ -612,7 +857,13 @@ async function refreshDynamicPrices(
   sites: SiteRecord[],
   sources: DynamicPriceSourceRecord[],
   verbose: boolean,
-  forceRefresh = false,
+  timeoutMs: number,
+  forceRefresh: boolean,
+  recordRevision: (
+    kind: "prices",
+    siteId: string,
+    snapshot: DynamicPriceSnapshotRecord,
+  ) => void,
 ): Promise<void> {
   for (const site of sites) {
     const source = sources.find((entry) => entry.siteId === site.id) ?? null;
@@ -631,8 +882,11 @@ async function refreshDynamicPrices(
     }
 
     try {
-      const snapshot = await getDynamicPriceSnapshot({ site, source });
+      const snapshot = await runCloudRequest(timeoutMs, (signal) =>
+        getDynamicPriceSnapshot({ site, source, signal }),
+      );
       upsertDynamicPriceSnapshot(db, site.id, snapshot);
+      recordRevision("prices", site.id, snapshot);
       logVerbose(verbose, `refreshed price snapshot for ${site.id}`);
     } catch (error) {
       logError(
@@ -674,7 +928,10 @@ function shouldRefreshDynamicPrice(
     return true;
   }
 
-  if (snapshot.provider !== source.provider) {
+  if (
+    snapshot.sourceId !== source.id ||
+    snapshot.provider !== source.provider
+  ) {
     return true;
   }
 
@@ -720,10 +977,10 @@ function buildBatteryStrategyHistoryRecord(
 
 function shouldRestoreDefaultStrategy(
   battery: BatteryRecord,
-  sample: NormalizedBatteryInfo,
+  sample: NormalizedBatteryInfo | null,
   now: Date,
 ): boolean {
-  if (!battery.manualModeActive || !battery.manualModeStarted) {
+  if (!battery.manualModeActive) {
     return false;
   }
 
@@ -733,6 +990,10 @@ function shouldRestoreDefaultStrategy(
 
   if (hasManualEndTimeElapsed(battery, now)) {
     return true;
+  }
+
+  if (!sample || !battery.manualModeStarted) {
+    return false;
   }
 
   if (battery.strategyMode === "self-consumption") {
@@ -829,6 +1090,9 @@ function hasManualEndTimeElapsed(battery: BatteryRecord, now: Date): boolean {
     return false;
   }
 
+  const deadline = battery.strategyRuntime.activeExpiresAt;
+  if (deadline) return now.getTime() >= Date.parse(deadline);
+
   const endTime = battery.strategyRuntime.manualTargetEndTime;
   const startedAt = battery.strategyRuntime.manualTargetStartedAt;
 
@@ -853,29 +1117,44 @@ function hasManualEndTimeElapsed(battery: BatteryRecord, now: Date): boolean {
   return now.getTime() >= endAt.getTime();
 }
 
-async function runScheduledStrategy(
+export async function runScheduledStrategy(
   db: ReturnType<typeof openDaemonDatabase>,
   battery: BatteryRecord,
   sample: NormalizedBatteryInfo,
+  observedAt: Date,
   now: Date,
   verbose: boolean,
+  mode: "live" | "shadow" = "live",
 ): Promise<void> {
   const activeItem = getActiveStrategyPlanItem(battery);
+  if (
+    mode === "shadow" &&
+    (!battery.enabled ||
+      battery.manualModeActive ||
+      battery.strategyRuntime.activeItemId ||
+      battery.strategyRuntime.pendingAutomaticWriteItemId ||
+      battery.strategyRuntime.pendingPlanSavedAt ||
+      battery.strategyMode !== "self-consumption" ||
+      sample.strategyMode !== "self-consumption")
+  ) {
+    return;
+  }
   const dueItems = battery.strategyPlan
     .slice(1)
-    .filter(
-      (item) =>
-        item.enabled &&
-        item.triggerKind !== BatteryStrategyTriggerKind.SolarProductionControl,
+    .filter((item) =>
+      mode === "shadow"
+        ? getProjectedEconomicActionKind(item) !== null
+        : item.enabled &&
+          item.triggerKind !==
+            BatteryStrategyTriggerKind.SolarProductionControl,
     );
   const dynamicPriceSamples = dueItems.some((item) =>
     isBatteryStrategyTriggerNeedingPriceSamples(item.triggerKind),
   )
-    ? readDynamicPriceSamples(db, battery.siteId)
+    ? readCurrentDynamicPriceSamples(db, battery.siteId)
     : [];
   const dynamicPriceSources =
     dynamicPriceSamples.length > 0 ? readDynamicPriceSources(db) : [];
-  const managedDeviceTelemetry = readManagedDeviceTelemetry(db);
   let runtime = battery.strategyRuntime;
   let batteryPowerSamples: ReturnType<typeof readBatteryPowerSamples> | null =
     null;
@@ -922,6 +1201,157 @@ async function runScheduledStrategy(
 
     return solarForecastSamples;
   };
+  const exportDeduction = resolveNormalizedImportExportSpread(
+    dynamicPriceSources,
+    battery.siteId,
+  );
+  const prepareRemainingAction = (
+    kind: "charge" | "discharge",
+    expiresAt: Date,
+    limitPercent?: number,
+  ) =>
+    prepareEconomicBatteryAction({
+      battery,
+      batteryPowerSamples: getBatteryPowerSamples(),
+      dynamicPriceSamples,
+      exportDeduction,
+      expiresAt,
+      kind,
+      ...(limitPercent === undefined ? {} : { limitPercent }),
+      now,
+      observedAt,
+      p1MeterSamples: getP1MeterSamples(),
+      sample,
+      solarEnergyProviderSamples: getSolarEnergyProviderSamples(),
+      solarForecastSamples: getSolarForecastSamples(),
+    });
+  const captureDecision = (
+    item: BatteryStrategyPlanItem,
+    markerAt: string | null,
+    stage: Parameters<typeof recordEconomicDecision>[1]["stage"],
+    details: Pick<
+      Parameters<typeof recordEconomicDecision>[1],
+      "snapshot" | "assessment" | "outcome" | "reason"
+    >,
+  ) => {
+    const triggerKind = item.triggerKind;
+    if (
+      item.targetMethod !== "auto" ||
+      (triggerKind !== BatteryStrategyTriggerKind.ImportShortage &&
+        triggerKind !== BatteryStrategyTriggerKind.ExportSurplus)
+    ) {
+      return;
+    }
+    recordEconomicDecision(db, {
+      ...details,
+      siteId: battery.siteId,
+      batteryId: battery.id,
+      triggerKind,
+      stage,
+      itemId: item.id,
+      markerAt,
+      decidedAt: now,
+      observedAt: observedAt.toISOString(),
+      socPercent: sample.socPercent,
+      capacityWh: sample.capacityWh,
+      tariffGeneratedAt: dynamicPriceSamples.at(-1)?.generatedAt ?? null,
+      ...(stage === "shadow" && markerAt === null
+        ? {
+            tariffCoverage: {
+              bucketCount: dynamicPriceSamples.length,
+              firstPeriodStart: dynamicPriceSamples[0]?.periodStart ?? null,
+              lastPeriodStart: dynamicPriceSamples.at(-1)?.periodStart ?? null,
+              coversCurrentQuarter: hasCurrentPriceInterval(
+                dynamicPriceSamples,
+                now,
+              ),
+            },
+          }
+        : {}),
+      forecastGeneratedAt:
+        readWeatherForecast(db, battery.siteId)?.generatedAt ?? null,
+      exportDeduction,
+    });
+  };
+  const captureScreen = (
+    item: BatteryStrategyPlanItem,
+    markerAt: Date | null,
+    outcome: "skip" | "retry",
+    reason: string,
+  ) =>
+    captureDecision(item, markerAt?.toISOString() ?? null, "screening", {
+      snapshot: null,
+      assessment: null,
+      outcome,
+      reason,
+    });
+  const assessCandidate = (
+    item: BatteryStrategyPlanItem,
+    markerAt: Date,
+    kind: "charge" | "discharge",
+    expiresAt: Date,
+    stage: "activation" | "shadow",
+  ) => {
+    const snapshot = prepareRemainingAction(kind, expiresAt);
+    const decision = replayEconomicBatteryAction(snapshot);
+    captureDecision(item, markerAt.toISOString(), stage, {
+      snapshot,
+      assessment: decision,
+      outcome:
+        decision.status === "selected"
+          ? "selected"
+          : decision.status === "unavailable"
+            ? "retry"
+            : "skip",
+      reason:
+        snapshot.unavailableReason ??
+        (decision.status === "no-action"
+          ? "No profitable reachable target."
+          : null),
+    });
+    return decision;
+  };
+  if (mode === "shadow") {
+    for (const item of dueItems) {
+      const kind = getProjectedEconomicActionKind(item);
+      const candidateMarker = getStrategyTriggerAt({
+        item,
+        now,
+        dynamicPriceSamples,
+      });
+      const expiresAt = candidateMarker
+        ? getProjectedEconomicActionExpiry(item, candidateMarker, now)
+        : null;
+      const markerAt = expiresAt ? candidateMarker : null;
+      if (
+        !kind ||
+        hasRecentEconomicShadowDecision(
+          db,
+          battery.siteId,
+          battery.id,
+          item.id,
+          markerAt,
+          now,
+        )
+      )
+        continue;
+      if (!markerAt) {
+        captureDecision(item, null, "shadow", {
+          snapshot: null,
+          assessment: null,
+          outcome: "skip",
+          reason: hasCurrentPriceInterval(dynamicPriceSamples, now)
+            ? "No eligible tariff marker this quarter."
+            : "No current-source tariff covers this quarter.",
+        });
+        continue;
+      }
+      if (expiresAt) assessCandidate(item, markerAt, kind, expiresAt, "shadow");
+    }
+    return;
+  }
+
+  const managedDeviceTelemetry = readManagedDeviceTelemetry(db);
   const getDynamicPriceTargetEstimate = (item: BatteryStrategyPlanItem) => {
     if (item.targetMethod !== "auto" || isDelayedChargePrepItem(item)) {
       return null;
@@ -959,10 +1389,10 @@ async function runScheduledStrategy(
 
     return estimate;
   };
-  const getDelayedChargePrepActivationSkipReason = (
+  const resolveDelayedChargePrepHandoff = (
     item: BatteryStrategyPlanItem,
     index: number,
-  ): string | null => {
+  ): { skipReason: string | null; handoffAt: Date | null } => {
     const delayedChargingItem = battery.strategyPlan
       .slice(index + 1)
       .find(
@@ -971,7 +1401,10 @@ async function runScheduledStrategy(
       );
 
     if (!delayedChargingItem) {
-      return `skipped: no paired delayed charging item resolved for delayed-charge prep item ${item.id}`;
+      return {
+        skipReason: `skipped: no paired delayed charging item resolved for delayed-charge prep item ${item.id}`,
+        handoffAt: null,
+      };
     }
 
     const delayedChargingEstimate =
@@ -989,16 +1422,22 @@ async function runScheduledStrategy(
     });
 
     if (skipReason !== null) {
-      return skipReason;
+      return { skipReason, handoffAt: null };
     }
 
-    return resolveCurrentExpectedSolarSurplus({
+    const currentSurplus = resolveCurrentExpectedSolarSurplus({
       batteryPowerSamples: getBatteryPowerSamples(),
       now,
       p1MeterSamples: getP1MeterSamples(),
       solarEnergyProviderSamples: getSolarEnergyProviderSamples(),
       solarForecastSamples: getSolarForecastSamples(),
-    }).skipReason;
+    });
+    return {
+      skipReason: currentSurplus.skipReason,
+      handoffAt: delayedChargingEstimate?.startTime
+        ? new Date(delayedChargingEstimate.startTime)
+        : null,
+    };
   };
 
   const resolveScheduledActivationCandidate = (
@@ -1008,9 +1447,12 @@ async function runScheduledStrategy(
     dynamicPriceTargetEstimate: ReturnType<
       typeof estimateDynamicPriceTarget
     > | null;
+    expiresAt: Date | null;
+    economicInputRevision: string | null;
     item: BatteryStrategyPlanItem;
     resolvedManualState: BatteryStrategyPlanItem["manualState"];
     runtimeTriggerAt: Date;
+    strategy: ReturnType<typeof resolveEffectiveBatteryStrategy>;
     triggerAt: Date;
   } | null => {
     for (
@@ -1021,6 +1463,26 @@ async function runScheduledStrategy(
       const item = battery.strategyPlan[index];
 
       if (!item || !item.enabled) {
+        continue;
+      }
+
+      const economicKind = getProjectedEconomicActionKind(item);
+      if (
+        economicKind &&
+        (isEconomicActionWindowReserved(runtime, now) ||
+          (activeItem &&
+            getEconomicActionKind(activeItem, battery.manualState)))
+      ) {
+        captureScreen(
+          item,
+          null,
+          "retry",
+          "Battery economic action window reserved.",
+        );
+        logVerbose(
+          verbose,
+          `waiting for battery ${battery.id} economic action window before evaluating item ${item.id}`,
+        );
         continue;
       }
 
@@ -1043,6 +1505,7 @@ async function runScheduledStrategy(
       });
 
       if (!triggerAt) {
+        captureScreen(item, null, "retry", "No applicable price marker.");
         logVerbose(
           verbose,
           `ignoring non-executable strategy item for ${battery.id}: ${describeStrategyPlanItem(item)}`,
@@ -1054,19 +1517,6 @@ async function runScheduledStrategy(
         item.targetMethod === "auto" && isDelayedChargingAutoDischargeItem(item)
           ? getDynamicPriceTargetEstimate(item)
           : null;
-
-      if (item.triggerKind === BatteryStrategyTriggerKind.ImportShortage) {
-        dynamicPriceTargetEstimate = estimateImportShortageDynamicTarget({
-          battery,
-          batteryPowerSamples: getBatteryPowerSamples(),
-          lowPriceMarkerTime: triggerAt,
-          now,
-          p1MeterSamples: getP1MeterSamples(),
-          sample,
-          solarEnergyProviderSamples: getSolarEnergyProviderSamples(),
-          solarForecastSamples: getSolarForecastSamples(),
-        });
-      }
 
       if (dynamicPriceTargetEstimate?.startTime) {
         const delayedChargingStartTime = new Date(
@@ -1106,18 +1556,19 @@ async function runScheduledStrategy(
         continue;
       }
 
-      const importShortageTargetAt =
-        item.triggerKind === BatteryStrategyTriggerKind.ImportShortage &&
-        dynamicPriceTargetEstimate?.targetTime
-          ? new Date(dynamicPriceTargetEstimate.targetTime)
-          : null;
-      const scheduledItemExpired =
-        importShortageTargetAt !== null &&
-        !Number.isNaN(importShortageTargetAt.getTime())
-          ? shouldSkipScheduledItem(item, importShortageTargetAt, now)
-          : shouldSkipScheduledItem(item, runtimeTriggerAt, now);
+      const scheduledItemExpired = shouldSkipScheduledItem(
+        item,
+        runtimeTriggerAt,
+        now,
+      );
 
       if (scheduledItemExpired) {
+        captureScreen(
+          item,
+          runtimeTriggerAt,
+          "skip",
+          "Price marker eligibility window elapsed.",
+        );
         logVerbose(
           verbose,
           `skipping expired strategy item for ${battery.id}: ${describeStrategyPlanItem(item)} triggerAt=${formatDaemonLogTimestamp(triggerAt)} now=${formatDaemonLogTimestamp(now)}`,
@@ -1141,6 +1592,65 @@ async function runScheduledStrategy(
         continue;
       }
 
+      if (economicKind) {
+        const expiresAt = getProjectedEconomicActionExpiry(
+          item,
+          runtimeTriggerAt,
+          now,
+        );
+        if (!expiresAt) {
+          captureScreen(
+            item,
+            runtimeTriggerAt,
+            "skip",
+            "Economic action window elapsed.",
+          );
+          continue;
+        }
+        const decision = assessCandidate(
+          item,
+          runtimeTriggerAt,
+          economicKind,
+          expiresAt,
+          "activation",
+        );
+        if (decision.status !== "selected") {
+          logVerbose(
+            verbose,
+            `economic decision for ${battery.id} item ${item.id}: ${decision.status}`,
+          );
+          continue;
+        }
+
+        const charging = economicKind === "charge";
+        const resolvedManualState = charging ? "charging" : "discharging";
+        const strategy = resolveEffectiveBatteryStrategy(battery, {
+          strategyMode: "manual",
+          manualState: resolvedManualState,
+          manualPowerW: charging
+            ? battery.maximumChargePowerW
+            : battery.maximumDischargePowerW,
+          manualTargetSoc: decision.targetPercent,
+          manualChargeTargetSoc: charging ? decision.targetPercent : null,
+          manualDischargeTargetSoc: charging ? null : decision.targetPercent,
+        });
+        return {
+          item,
+          strategy,
+          triggerAt,
+          runtimeTriggerAt,
+          resolvedManualState,
+          expiresAt: new Date(decision.expiresAtMs),
+          dynamicPriceTargetEstimate: null,
+          economicInputRevision: getEconomicInputRevision(
+            db,
+            battery.siteId,
+            dynamicPriceSamples,
+            exportDeduction,
+          ),
+        };
+      }
+
       const scheduledStartSkipReason = getScheduledStartSkipReason({
         batteryId: battery.id,
         item,
@@ -1151,7 +1661,8 @@ async function runScheduledStrategy(
       });
 
       if (scheduledStartSkipReason !== null) {
-        logInfoWithVerboseDetails(
+        captureScreen(item, runtimeTriggerAt, "skip", scheduledStartSkipReason);
+        logRepeatedInfoWithVerboseDetails(
           verbose,
           scheduledStartSkipReason,
           `skipping strategy item for ${battery.id}: ${describeStrategyPlanItemWithIndex(battery, item)} triggerAt=${formatDaemonLogTimestamp(triggerAt)} now=${formatDaemonLogTimestamp(now)}`,
@@ -1175,14 +1686,17 @@ async function runScheduledStrategy(
         continue;
       }
 
+      let prepHandoffAt: Date | null = null;
       if (isDelayedChargePrepItem(item)) {
-        const skipReason = getDelayedChargePrepActivationSkipReason(
+        const { skipReason, handoffAt } = resolveDelayedChargePrepHandoff(
           item,
           index,
         );
 
+        prepHandoffAt = handoffAt;
+
         if (skipReason !== null) {
-          logInfoWithVerboseDetails(
+          logRepeatedInfoWithVerboseDetails(
             verbose,
             skipReason,
             `skipping strategy item for ${battery.id}: ${describeStrategyPlanItemWithIndex(battery, item)} triggerAt=${formatDaemonLogTimestamp(triggerAt)} now=${formatDaemonLogTimestamp(now)}`,
@@ -1210,16 +1724,27 @@ async function runScheduledStrategy(
       dynamicPriceTargetEstimate ??= getDynamicPriceTargetEstimate(item);
 
       if (dynamicPriceTargetEstimate?.skipReason) {
+        captureScreen(
+          item,
+          runtimeTriggerAt,
+          dynamicPriceTargetEstimate.retryOnMissingInputs ? "retry" : "skip",
+          dynamicPriceTargetEstimate.skipReason,
+        );
         if (
+          !dynamicPriceTargetEstimate.retryOnMissingInputs &&
           !dynamicPriceTargetEstimate.skipReason.startsWith(
             "skipped: no net solar charge expected",
           )
         ) {
-          logInfoWithVerboseDetails(
+          logRepeatedInfoWithVerboseDetails(
             verbose,
             dynamicPriceTargetEstimate.skipReason,
             `skipping strategy item for ${battery.id}: ${describeStrategyPlanItemWithIndex(battery, item)} triggerAt=${formatDaemonLogTimestamp(triggerAt)} now=${formatDaemonLogTimestamp(now)}`,
           );
+        }
+        if (dynamicPriceTargetEstimate.retryOnMissingInputs) {
+          logVerbose(verbose, dynamicPriceTargetEstimate.skipReason);
+          continue;
         }
         runtime = {
           ...runtime,
@@ -1240,14 +1765,90 @@ async function runScheduledStrategy(
         continue;
       }
 
+      const resolvedManualState = resolveEstimatedManualState({
+        fallbackManualState: item.manualState,
+        resolvedManualState: dynamicPriceTargetEstimate?.resolvedManualState,
+        targetMethod: item.targetMethod,
+      });
+      const strategy = resolveEffectiveBatteryStrategy(
+        battery,
+        applyEstimatedTargetToStrategy(
+          resolveBatteryStrategyFromPlanItem({
+            item,
+            minimumDischargePercent: battery.minimumDischargePercent,
+            maximumChargePowerW: battery.maximumChargePowerW,
+            maximumDischargePowerW: battery.maximumDischargePowerW,
+          }),
+          item,
+          resolvedManualState,
+          dynamicPriceTargetEstimate?.estimatedTargetPercent ?? null,
+          battery.minimumDischargePercent,
+          battery.maximumChargePowerW,
+          battery.maximumDischargePowerW,
+        ),
+      );
+
+      if (
+        isBatteryStrategyPriceTrigger(item.triggerKind) &&
+        strategy.strategyMode === "manual" &&
+        !hasCurrentPriceInterval(dynamicPriceSamples, now)
+      ) {
+        captureScreen(
+          item,
+          runtimeTriggerAt,
+          "retry",
+          "Current tariff interval unavailable.",
+        );
+        logVerbose(
+          verbose,
+          `waiting for a current price interval for ${battery.id} item ${item.id}`,
+        );
+        continue;
+      }
+
+      if (
+        item.targetMethod === "auto" &&
+        strategy.strategyMode === "manual" &&
+        strategy.manualTargetSoc !== null &&
+        sample.socPercent !== null &&
+        ((strategy.manualState === "charging" &&
+          strategy.manualTargetSoc <= sample.socPercent) ||
+          (strategy.manualState === "discharging" &&
+            strategy.manualTargetSoc >= sample.socPercent))
+      ) {
+        captureScreen(
+          item,
+          runtimeTriggerAt,
+          "skip",
+          "Effective SoC target already reached.",
+        );
+        logVerbose(
+          verbose,
+          `skipping strategy item for ${battery.id}: ${describeStrategyPlanItem(item)} effective SoC target ${strategy.manualTargetSoc}% is already reached`,
+        );
+        continue;
+      }
+
+      const expiresAt = getAutomaticActionExpiry({
+        item,
+        now,
+        markerAt: runtimeTriggerAt,
+        prepHandoffAt,
+      });
+      if (
+        (expiresAt && expiresAt.getTime() <= now.getTime()) ||
+        (isDelayedChargePrepItem(item) && !expiresAt)
+      ) {
+        continue;
+      }
+
       return {
         dynamicPriceTargetEstimate,
+        economicInputRevision: null,
+        expiresAt,
         item,
-        resolvedManualState: resolveEstimatedManualState({
-          fallbackManualState: item.manualState,
-          resolvedManualState: dynamicPriceTargetEstimate?.resolvedManualState,
-          targetMethod: item.targetMethod,
-        }),
+        resolvedManualState,
+        strategy,
         runtimeTriggerAt,
         triggerAt,
       };
@@ -1255,19 +1856,6 @@ async function runScheduledStrategy(
 
     return null;
   };
-
-  if (battery.strategyRuntime.activeItemId && activeItem === null) {
-    logVerbose(
-      verbose,
-      `restoring default strategy for ${battery.id} because active item ${battery.strategyRuntime.activeItemId} is no longer in the plan`,
-    );
-    await restoreFallbackStrategy(
-      db,
-      battery,
-      battery.strategyRuntime.activeItemId,
-    );
-    return;
-  }
 
   const activeItemIndex = activeItem
     ? battery.strategyPlan.findIndex((item) => item.id === activeItem.id)
@@ -1280,6 +1868,32 @@ async function runScheduledStrategy(
       : null;
 
   if (activeItem && higherPriorityCandidate === null) {
+    if (isDelayedChargePrepItem(activeItem)) {
+      const { skipReason } = resolveDelayedChargePrepHandoff(
+        activeItem,
+        activeItemIndex,
+      );
+      if (skipReason) {
+        await stopAutomaticAction(db, battery, activeItem.id, skipReason);
+        return;
+      }
+    }
+
+    if (
+      isBatteryStrategyPriceTrigger(activeItem.triggerKind) &&
+      (dynamicPriceSamples.length === 0 ||
+        (battery.strategyMode === "manual" &&
+          !hasCurrentPriceInterval(dynamicPriceSamples, now)))
+    ) {
+      await stopAutomaticAction(
+        db,
+        battery,
+        activeItem.id,
+        "current tariff interval or source snapshot unavailable",
+      );
+      return;
+    }
+
     if (
       shouldMarkScheduledItemObserved({ item: activeItem, runtime, sample })
     ) {
@@ -1328,6 +1942,96 @@ async function runScheduledStrategy(
     });
 
     if (completion === null) {
+      const progress = getAutomaticActionProgress({
+        battery,
+        item: activeItem,
+        runtime,
+        sample,
+        now,
+      });
+      if (progress?.status === "stalled") {
+        await stopAutomaticAction(
+          db,
+          battery,
+          activeItem.id,
+          "confirmed action stalled without SoC progress",
+        );
+        return;
+      }
+      if (progress?.status === "progress") {
+        runtime = {
+          ...runtime,
+          activeLastProgressAt: progress.progressAt,
+          activeProgressSocPercent: progress.socPercent,
+        };
+        updateBatteryStrategyRuntime(db, {
+          batteryId: battery.id,
+          siteId: battery.siteId,
+          strategyRuntime: runtime,
+        });
+      }
+      const economicKind =
+        battery.strategyMode === "manual"
+          ? getEconomicActionKind(activeItem, battery.manualState)
+          : null;
+      if (economicKind) {
+        const revision = getEconomicInputRevision(
+          db,
+          battery.siteId,
+          dynamicPriceSamples,
+          exportDeduction,
+        );
+        if (revision !== runtime.activeEconomicInputRevision) {
+          const targetPercent =
+            runtime.activeTargetSocPercent ?? battery.manualTargetSoc;
+          const expiresAt = new Date(runtime.activeExpiresAt ?? "");
+          const snapshot =
+            targetPercent !== null && expiresAt.getTime() > now.getTime()
+              ? prepareRemainingAction(economicKind, expiresAt, targetPercent)
+              : null;
+          const reassessment =
+            snapshot && replayEconomicBatteryAction(snapshot);
+          const keep =
+            reassessment?.status === "selected" &&
+            reassessment.targetPercent === targetPercent &&
+            reassessment.expiresAtMs >= expiresAt.getTime();
+          captureDecision(
+            activeItem,
+            runtime.lastTriggeredAtByItemId[activeItem.id] ?? null,
+            "revalidation",
+            {
+              snapshot,
+              assessment: reassessment,
+              outcome: keep ? "keep" : "stop",
+              reason:
+                snapshot?.unavailableReason ??
+                (keep
+                  ? null
+                  : "Updated data does not justify the remaining target and deadline."),
+            },
+          );
+          if (!keep) {
+            await stopAutomaticAction(
+              db,
+              battery,
+              activeItem.id,
+              reassessment?.status === "unavailable"
+                ? "updated data cannot validate the remaining action"
+                : "updated data does not justify the remaining target",
+            );
+            return;
+          }
+          updateBatteryStrategyRuntime(db, {
+            batteryId: battery.id,
+            siteId: battery.siteId,
+            strategyRuntime: {
+              ...runtime,
+              activeEconomicInputRevision: revision,
+            },
+          });
+        }
+      }
+
       logVerbose(
         verbose,
         `keeping active strategy item for ${battery.id}: ${describeStrategyPlanItem(activeItem)}`,
@@ -1350,27 +2054,28 @@ async function runScheduledStrategy(
           `export surplus completed for ${battery.id}, activating delayed-charge prep`,
           `export surplus completed for ${battery.id}: ${describeStrategyPlanItemWithIndex(battery, activeItem)}, activating ${describeStrategyPlanItemWithIndex(battery, prepCandidate.item)}`,
         );
-        const prepStrategy = applyEstimatedTargetToStrategy(
-          resolveBatteryStrategyFromPlanItem({
-            item: prepCandidate.item,
-            minimumDischargePercent: battery.minimumDischargePercent,
-            maximumChargePowerW: battery.maximumChargePowerW,
-            maximumDischargePowerW: battery.maximumDischargePowerW,
-          }),
-          prepCandidate.item,
-          prepCandidate.resolvedManualState,
-          prepCandidate.dynamicPriceTargetEstimate?.estimatedTargetPercent ??
-            null,
-          battery.minimumDischargePercent,
-          battery.maximumChargePowerW,
-          battery.maximumDischargePowerW,
-        );
+        const prepStrategy = prepCandidate.strategy;
 
+        const claimed = recordPendingAutomaticWrite(
+          db,
+          battery,
+          prepCandidate.item.id,
+          prepCandidate.runtimeTriggerAt,
+          now,
+        );
+        if (!claimed) return;
+        runtime = claimed;
         await createBatteryPlugin(battery).setStrategy(prepStrategy);
+        if (!canCommitAutomaticWrite(db, battery, prepCandidate.item.id)) {
+          return;
+        }
 
         const appliedAt = new Date();
         const prepRuntime = acknowledgePendingBatteryStrategyPlan(
           {
+            activeExpiresAt: prepCandidate.expiresAt?.toISOString() ?? null,
+            economicActionWindowUntil:
+              runtime.economicActionWindowUntil ?? null,
             activeItemId: needsCompletionTracking(prepCandidate.item)
               ? prepCandidate.item.id
               : null,
@@ -1379,12 +2084,9 @@ async function runScheduledStrategy(
               prepCandidate.item.targetMethod === "auto"
                 ? prepCandidate.resolvedManualState
                 : null,
-            activeTargetSocPercent:
-              needsCompletionTracking(prepCandidate.item) &&
-              prepCandidate.item.targetMethod === "auto"
-                ? (prepCandidate.dynamicPriceTargetEstimate
-                    ?.estimatedTargetPercent ?? null)
-                : null,
+            activeTargetSocPercent: needsCompletionTracking(prepCandidate.item)
+              ? prepStrategy.manualTargetSoc
+              : null,
             activeReserveSocPercent:
               needsCompletionTracking(prepCandidate.item) &&
               prepCandidate.item.targetMethod === "auto"
@@ -1423,18 +2125,20 @@ async function runScheduledStrategy(
           appliedAt,
         );
 
-        updateBatteryStrategyState(db, {
-          batteryId: battery.id,
-          siteId: battery.siteId,
-          manualModeActive: false,
-          manualModeStarted: false,
-          strategy: prepStrategy,
-        });
-        updateBatteryStrategyRuntime(db, {
-          batteryId: battery.id,
-          siteId: battery.siteId,
-          strategyRuntime: prepRuntime,
-        });
+        db.transaction(() => {
+          updateBatteryStrategyState(db, {
+            batteryId: battery.id,
+            siteId: battery.siteId,
+            manualModeActive: false,
+            manualModeStarted: false,
+            strategy: prepStrategy,
+          });
+          updateBatteryStrategyRuntime(db, {
+            batteryId: battery.id,
+            siteId: battery.siteId,
+            strategyRuntime: prepRuntime,
+          });
+        })();
 
         logInfoWithVerboseDetails(
           verbose,
@@ -1509,9 +2213,12 @@ async function runScheduledStrategy(
 
   const {
     dynamicPriceTargetEstimate,
+    economicInputRevision,
+    expiresAt,
     item,
     resolvedManualState,
     runtimeTriggerAt,
+    strategy,
     triggerAt,
   } = activationCandidate;
 
@@ -1523,43 +2230,50 @@ async function runScheduledStrategy(
     );
   }
 
-  const strategy = applyEstimatedTargetToStrategy(
-    resolveBatteryStrategyFromPlanItem({
-      item,
-      minimumDischargePercent: battery.minimumDischargePercent,
-      maximumChargePowerW: battery.maximumChargePowerW,
-      maximumDischargePowerW: battery.maximumDischargePowerW,
-    }),
-    item,
-    resolvedManualState,
-    dynamicPriceTargetEstimate?.estimatedTargetPercent ?? null,
-    battery.minimumDischargePercent,
-    battery.maximumChargePowerW,
-    battery.maximumDischargePowerW,
-  );
-
   logVerbose(
     verbose,
     `activating strategy item for ${battery.id}: ${describeStrategyPlanItemWithIndex(battery, item)}`,
   );
 
+  if (expiresAt) {
+    const claimed = recordPendingAutomaticWrite(
+      db,
+      battery,
+      item.id,
+      runtimeTriggerAt,
+      now,
+      getEconomicActionKind(item, strategy.manualState) !== null,
+    );
+    if (!claimed) return;
+    runtime = claimed;
+  }
   await createBatteryPlugin(battery).setStrategy(strategy);
+  if (expiresAt && !canCommitAutomaticWrite(db, battery, item.id)) {
+    return;
+  }
 
   const nextRuntime = acknowledgePendingBatteryStrategyPlan(
     {
+      activeExpiresAt: expiresAt?.toISOString() ?? null,
+      activeEconomicInputRevision: economicInputRevision,
       activeItemId: needsCompletionTracking(item) ? item.id : null,
       activeResolvedManualState:
         needsCompletionTracking(item) && item.targetMethod === "auto"
           ? resolvedManualState
           : null,
-      activeTargetSocPercent:
-        needsCompletionTracking(item) && item.targetMethod === "auto"
-          ? (dynamicPriceTargetEstimate?.estimatedTargetPercent ?? null)
-          : null,
+      activeTargetSocPercent: needsCompletionTracking(item)
+        ? strategy.strategyMode === "manual"
+          ? strategy.manualTargetSoc
+          : item.targetMethod === "auto"
+            ? (dynamicPriceTargetEstimate?.estimatedTargetPercent ?? null)
+            : null
+        : null,
       activeReserveSocPercent:
         needsCompletionTracking(item) && item.targetMethod === "auto"
-          ? (dynamicPriceTargetEstimate?.estimatedReservePercentAtTargetTime ??
-            null)
+          ? economicInputRevision
+            ? battery.minimumDischargePercent
+            : (dynamicPriceTargetEstimate?.estimatedReservePercentAtTargetTime ??
+              null)
           : null,
       activeTargetTime:
         needsCompletionTracking(item) && item.targetMethod === "auto"
@@ -1590,13 +2304,9 @@ async function runScheduledStrategy(
       activeStartSocPercent: needsCompletionTracking(item)
         ? sample.socPercent
         : null,
+      economicActionWindowUntil: runtime.economicActionWindowUntil ?? null,
       lastTriggeredAtByItemId: {
         ...runtime.lastTriggeredAtByItemId,
-        ...getSameDayLowerPriorityBuiltInSuppressions({
-          battery,
-          item,
-          now,
-        }),
         [item.id]: runtimeTriggerAt.toISOString(),
       },
       lastTriggeredRecordedAtByItemId: {
@@ -1607,18 +2317,20 @@ async function runScheduledStrategy(
     now,
   );
 
-  updateBatteryStrategyState(db, {
-    batteryId: battery.id,
-    siteId: battery.siteId,
-    manualModeActive: false,
-    manualModeStarted: false,
-    strategy,
-  });
-  updateBatteryStrategyRuntime(db, {
-    batteryId: battery.id,
-    siteId: battery.siteId,
-    strategyRuntime: nextRuntime,
-  });
+  db.transaction(() => {
+    updateBatteryStrategyState(db, {
+      batteryId: battery.id,
+      siteId: battery.siteId,
+      manualModeActive: false,
+      manualModeStarted: false,
+      strategy,
+    });
+    updateBatteryStrategyRuntime(db, {
+      batteryId: battery.id,
+      siteId: battery.siteId,
+      strategyRuntime: nextRuntime,
+    });
+  })();
 
   if (!shouldWaitForObservedStart(item, resolvedManualState)) {
     logInfoWithVerboseDetails(
@@ -1648,6 +2360,7 @@ async function runScheduledStrategy(
                   ).toISOString()
                 : null,
               targetSocPercent:
+                nextRuntime.activeTargetSocPercent ??
                 dynamicPriceTargetEstimate.estimatedTargetPercent,
               reserveSocPercent:
                 dynamicPriceTargetEstimate.estimatedReservePercentAtTargetTime,
@@ -1662,130 +2375,26 @@ async function runScheduledStrategy(
   return;
 }
 
-async function runIndependentSolarProductionControlStrategy(
-  db: ReturnType<typeof openDaemonDatabase>,
-  battery: BatteryRecord,
-  now: Date,
-  verbose: boolean,
-): Promise<void> {
-  const item =
-    battery.strategyPlan.find(
-      (entry) =>
-        entry.enabled &&
-        entry.triggerKind === BatteryStrategyTriggerKind.SolarProductionControl,
-    ) ?? null;
+function getEconomicActionKind(
+  item: BatteryStrategyPlanItem,
+  manualState: BatteryRecord["manualState"],
+): "charge" | "discharge" | null {
+  const kind = getProjectedEconomicActionKind(item);
+  return (kind === "charge" && manualState === "charging") ||
+    (kind === "discharge" && manualState === "discharging")
+    ? kind
+    : null;
+}
 
-  if (item === null) {
-    return;
-  }
-
-  const dynamicPriceSamples = readDynamicPriceSamples(db, battery.siteId);
-  const normalizedImportExportSpread = resolveNormalizedImportExportSpread(
-    readDynamicPriceSources(db),
-    battery.siteId,
-  );
-  const decision = getSolarProductionControlDecision({
-    item,
-    now,
-    dynamicPriceSamples,
-    normalizedImportExportSpread,
-  });
-
-  if (decision === null) {
-    logVerbose(
-      verbose,
-      `solar production control has no active price decision for ${battery.id}`,
-    );
-    return;
-  }
-
-  if (
-    isItemAlreadyTriggeredToday({
-      runtime: battery.strategyRuntime,
-      itemId: item.id,
-      triggerAt: decision.triggerAt,
-    })
-  ) {
-    return;
-  }
-
-  const providers = readSolarEnergyProviders(db).filter(
-    (provider) => provider.siteId === battery.siteId && provider.enabled,
-  );
-
-  if (providers.length === 0) {
-    logVerbose(
-      verbose,
-      `solar production control has no enabled providers for ${battery.id}`,
-    );
-    return;
-  }
-
-  const telemetry = readManagedDeviceTelemetry(db);
-  const latestControlRequestsByProvider = new Map(
-    readLatestSolarEnergyProviderControlRequests(db).map((request) => [
-      `${request.siteId}:${request.providerId}`,
-      request,
-    ]),
-  );
-  let processedProviderCount = 0;
-
-  for (const provider of providers) {
-    const providerTelemetry =
-      telemetry.find(
-        (entry) =>
-          entry.kind === "solar-energy-provider" &&
-          entry.deviceId === provider.id,
-      ) ?? null;
-    const latestControlRequest =
-      latestControlRequestsByProvider.get(
-        `${provider.siteId}:${provider.id}`,
-      ) ?? null;
-    const currentStatus = resolveEffectiveSolarProductionControlStatus(
-      providerTelemetry,
-      latestControlRequest,
-    );
-
-    processedProviderCount += 1;
-    const currentlyEnabled = currentStatus === "enabled";
-
-    if (currentlyEnabled === decision.desiredEnabled) {
-      continue;
-    }
-
-    queueSolarEnergyProviderControlRequest(db, {
-      providerId: provider.id,
-      requestedAt: now.toISOString(),
-      requestedEnabled: decision.desiredEnabled,
-      siteId: provider.siteId,
-    });
-
-    logInfoWithVerboseDetails(
-      verbose,
-      `queued solar production ${decision.desiredEnabled ? "enable" : "disable"} for ${provider.id} because export price is ${decision.exportPrice.toFixed(3)}`,
-      `queued independent solar production control for ${provider.id}: importPrice=${decision.importPrice.toFixed(3)} exportPrice=${decision.exportPrice.toFixed(3)} triggerAt=${formatDaemonLogTimestamp(decision.triggerAt)}`,
-    );
-  }
-
-  if (processedProviderCount === 0) {
-    return;
-  }
-
-  updateBatteryStrategyRuntime(db, {
-    batteryId: battery.id,
-    siteId: battery.siteId,
-    strategyRuntime: {
-      ...battery.strategyRuntime,
-      lastTriggeredAtByItemId: {
-        ...battery.strategyRuntime.lastTriggeredAtByItemId,
-        [item.id]: decision.triggerAt.toISOString(),
-      },
-      lastTriggeredRecordedAtByItemId: {
-        ...battery.strategyRuntime.lastTriggeredRecordedAtByItemId,
-        [item.id]: now.toISOString(),
-      },
-    },
-  });
+function getEconomicInputRevision(
+  db: Database,
+  siteId: string,
+  prices: ReturnType<typeof readCurrentDynamicPriceSamples>,
+  exportDeduction: number | null,
+): string {
+  return Bun.hash(
+    JSON.stringify([prices, exportDeduction, readWeatherForecast(db, siteId)]),
+  ).toString(16);
 }
 
 function getActiveStrategyPlanItem(
@@ -1797,7 +2406,11 @@ function getActiveStrategyPlanItem(
     return null;
   }
 
-  return battery.strategyPlan.find((item) => item.id === activeItemId) ?? null;
+  return (
+    battery.strategyPlan.find(
+      (item) => item.id === activeItemId && item.enabled,
+    ) ?? null
+  );
 }
 
 function applyEstimatedTargetToStrategy(
@@ -1862,6 +2475,9 @@ function applyEstimatedTargetToStrategy(
 function describeEstimatedRuntimeReasoning(
   runtime: BatteryRecord["strategyRuntime"],
 ): string {
+  if (runtime.activeEconomicInputRevision) {
+    return "projected tariff cost, solar recovery, and household load";
+  }
   return runtime.activeTargetTime
     ? "recent site usage and predicted solar recovery"
     : "recent site usage";
@@ -1918,14 +2534,101 @@ function formatStrategyObservationDelay(
   return ` after ${delaySeconds}s`;
 }
 
+export function recordPendingAutomaticWrite(
+  db: ReturnType<typeof openDaemonDatabase>,
+  battery: BatteryRecord,
+  itemId: string,
+  markerAt: Date,
+  now: Date,
+  reserveEconomicWindow = false,
+): BatteryRecord["strategyRuntime"] | null {
+  return db
+    .transaction(() => {
+      const current = readBatteryById(db, battery.siteId, battery.id);
+      if (!current?.enabled || current.manualModeActive) return null;
+      const runtime = current.strategyRuntime;
+      const activeItem = getActiveStrategyPlanItem(current);
+      if (
+        runtime.pendingAutomaticWriteItemId ||
+        runtime.activeItemId !== battery.strategyRuntime.activeItemId ||
+        (reserveEconomicWindow &&
+          runtime.economicActionWindowUntil !==
+            battery.strategyRuntime.economicActionWindowUntil) ||
+        runtime.pendingPlanSavedAt !==
+          battery.strategyRuntime.pendingPlanSavedAt ||
+        JSON.stringify(current.strategyPlan) !==
+          JSON.stringify(battery.strategyPlan) ||
+        (reserveEconomicWindow &&
+          (isEconomicActionWindowReserved(runtime, now) ||
+            (activeItem &&
+              getEconomicActionKind(activeItem, current.manualState))))
+      ) {
+        return null;
+      }
+
+      const claimed = {
+        ...runtime,
+        economicActionWindowUntil: reserveEconomicWindow
+          ? getEconomicActionWindowEnd(now)
+          : (runtime.economicActionWindowUntil ?? null),
+        pendingAutomaticWriteItemId: itemId,
+        lastTriggeredAtByItemId: {
+          ...runtime.lastTriggeredAtByItemId,
+          [itemId]: markerAt.toISOString(),
+        },
+        lastTriggeredRecordedAtByItemId: {
+          ...runtime.lastTriggeredRecordedAtByItemId,
+          [itemId]: now.toISOString(),
+        },
+      };
+      updateBatteryStrategyRuntime(db, {
+        batteryId: battery.id,
+        siteId: battery.siteId,
+        strategyRuntime: claimed,
+      });
+      return claimed;
+    })
+    .immediate();
+}
+
+function canCommitAutomaticWrite(
+  db: ReturnType<typeof openDaemonDatabase>,
+  battery: BatteryRecord,
+  itemId: string,
+): boolean {
+  const current = readBatteryById(db, battery.siteId, battery.id);
+  return (
+    current !== null &&
+    current.enabled &&
+    !current.manualModeActive &&
+    current.strategyRuntime.pendingAutomaticWriteItemId === itemId &&
+    current.strategyRuntime.pendingPlanSavedAt ===
+      battery.strategyRuntime.pendingPlanSavedAt &&
+    JSON.stringify(current.strategyPlan) ===
+      JSON.stringify(battery.strategyPlan)
+  );
+}
+
+async function stopAutomaticAction(
+  db: ReturnType<typeof openDaemonDatabase>,
+  battery: BatteryRecord,
+  itemId: string,
+  reason: string,
+): Promise<void> {
+  await restoreFallbackStrategy(db, battery, itemId, false, "self-consumption");
+  logInfo(`stopped automatic action ${itemId} for ${battery.id}: ${reason}`);
+}
+
 async function restoreFallbackStrategy(
   db: ReturnType<typeof openDaemonDatabase>,
   battery: BatteryRecord,
   completedItemId: string,
   verbose = false,
+  mode?: "self-consumption",
 ): Promise<void> {
+  const fallbackItem = getFallbackStrategyPlanItem(battery);
   const fallbackStrategy = resolveBatteryStrategyFromPlanItem({
-    item: battery.strategyPlan[0],
+    item: mode ? { ...fallbackItem, strategyMode: mode } : fallbackItem,
     minimumDischargePercent: battery.minimumDischargePercent,
     maximumChargePowerW: battery.maximumChargePowerW,
     maximumDischargePowerW: battery.maximumDischargePowerW,
@@ -1943,6 +2646,7 @@ async function restoreFallbackStrategy(
     (item) => item.id === completedItemId,
   );
   const completedRuntimeTriggeredAt =
+    battery.strategyRuntime.pendingAutomaticWriteItemId !== completedItemId &&
     completedItem &&
     isDelayedChargingAutoDischargeItem(completedItem) &&
     battery.strategyRuntime.activeTargetTime &&
@@ -1965,18 +2669,20 @@ async function restoreFallbackStrategy(
     appliedAt,
   );
 
-  updateBatteryStrategyState(db, {
-    batteryId: battery.id,
-    siteId: battery.siteId,
-    manualModeActive: false,
-    manualModeStarted: false,
-    strategy: fallbackStrategy,
-  });
-  updateBatteryStrategyRuntime(db, {
-    batteryId: battery.id,
-    siteId: battery.siteId,
-    strategyRuntime: nextRuntime,
-  });
+  db.transaction(() => {
+    updateBatteryStrategyState(db, {
+      batteryId: battery.id,
+      siteId: battery.siteId,
+      manualModeActive: false,
+      manualModeStarted: false,
+      strategy: fallbackStrategy,
+    });
+    updateBatteryStrategyRuntime(db, {
+      batteryId: battery.id,
+      siteId: battery.siteId,
+      strategyRuntime: nextRuntime,
+    });
+  })();
 }
 
 function createBatteryControlSnapshot(
@@ -2013,14 +2719,15 @@ function logAppliedBatteryControlChanges(
   const manualChanged = previous.manualSignature !== current.manualSignature;
   const planChanged =
     previous.strategyPlanSignature !== current.strategyPlanSignature;
-  let dynamicPriceSamples: ReturnType<typeof readDynamicPriceSamples> = [];
+  let dynamicPriceSamples: ReturnType<typeof readCurrentDynamicPriceSamples> =
+    [];
 
   if (
     battery.strategyPlan.some((item) =>
       isBatteryStrategyTriggerNeedingPriceSamples(item.triggerKind),
     )
   ) {
-    dynamicPriceSamples = readDynamicPriceSamples(db, battery.siteId);
+    dynamicPriceSamples = readCurrentDynamicPriceSamples(db, battery.siteId);
   }
 
   if (planChanged) {
@@ -2080,7 +2787,7 @@ function describeCurrentBatteryStrategy(battery: BatteryRecord): string {
 function describeTriggeredStrategyItemsBeforeNow(
   battery: BatteryRecord,
   now: Date,
-  dynamicPriceSamples: ReturnType<typeof readDynamicPriceSamples> = [],
+  dynamicPriceSamples: ReturnType<typeof readCurrentDynamicPriceSamples> = [],
 ): string {
   const items = battery.strategyPlan.slice(1).flatMap((item) => {
     if (!item.enabled) {
@@ -2116,7 +2823,7 @@ function describeTriggeredStrategyItemsBeforeNow(
 function describeNextStrategyItemForToday(
   battery: BatteryRecord,
   now: Date,
-  dynamicPriceSamples: ReturnType<typeof readDynamicPriceSamples> = [],
+  dynamicPriceSamples: ReturnType<typeof readCurrentDynamicPriceSamples> = [],
 ): string {
   for (const item of battery.strategyPlan.slice(1)) {
     if (!item.enabled) {
@@ -2157,7 +2864,7 @@ function logVerbose(enabled: boolean, message: string): void {
     return;
   }
 
-  writeDaemonLog("verbose", message);
+  repeatedLogs.report("verbose", message);
 }
 
 function logInfoWithVerboseDetails(
@@ -2169,16 +2876,26 @@ function logInfoWithVerboseDetails(
   logVerbose(verbose, details);
 }
 
+function logRepeatedInfoWithVerboseDetails(
+  verbose: boolean,
+  summary: string,
+  details: string,
+): void {
+  if (repeatedLogs.report("info", summary)) {
+    logVerbose(verbose, details);
+  }
+}
+
 function logInfo(message: string): void {
   writeDaemonLog("info", message);
 }
 
 function logWarn(message: string): void {
-  writeDaemonLog("warn", message);
+  repeatedLogs.report("warn", message);
 }
 
 function logError(message: string): void {
-  writeDaemonLog("error", message);
+  repeatedLogs.report("error", message);
 }
 
 function writeDaemonLog(level: DaemonLogLevel, message: string): void {
@@ -2256,13 +2973,15 @@ function inferDaemonLogCategory(message: string): string {
   return "generic";
 }
 
-try {
-  main();
-} catch (error) {
-  if (error instanceof DaemonStartupError) {
-    console.error(`[daemon] ${error.message}`);
-    process.exit(1);
-  }
+if (import.meta.main) {
+  try {
+    main();
+  } catch (error) {
+    if (error instanceof DaemonStartupError) {
+      console.error(`[daemon] ${error.message}`);
+      process.exit(1);
+    }
 
-  throw error;
+    throw error;
+  }
 }

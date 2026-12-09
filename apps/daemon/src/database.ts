@@ -150,7 +150,13 @@ interface SolarForecastSampleRow {
   cloud_opacity_percent: number | null;
 }
 
-interface P1MeterSampleRow {
+interface IntervalPowerRow {
+  covered_ms: number | null;
+  positive_watt_ms: number | null;
+  negative_watt_ms: number | null;
+}
+
+interface P1MeterSampleRow extends IntervalPowerRow {
   site_id: string;
   meter_id: string;
   period_start: string;
@@ -158,7 +164,7 @@ interface P1MeterSampleRow {
   power_w: number | null;
 }
 
-interface BatteryPowerSampleRow {
+interface BatteryPowerSampleRow extends IntervalPowerRow {
   site_id: string;
   battery_id: string;
   period_start: string;
@@ -225,8 +231,15 @@ export interface SolarEnergyProviderControlRequestRecord {
 }
 
 const SAMPLE_PERIOD_MINUTES = 15;
+const SAMPLE_PERIOD_MS = SAMPLE_PERIOD_MINUTES * 60_000;
+const MIN_INTERVAL_COVERAGE_MS = SAMPLE_PERIOD_MS * 0.8;
+const MAX_POWER_READING_GAP_MS = 30_000;
 const SAMPLE_RETENTION_DAYS = 30;
 const SAMPLE_RETENTION_MS = SAMPLE_RETENTION_DAYS * 24 * 60 * 60 * 1_000;
+
+const DAEMON_LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
+const DAEMON_LOG_MAX_ROWS = 50_000;
+export const DAEMON_LOG_PRUNE_BATCH_SIZE = 5_000;
 
 export function openDaemonDatabase(databasePath = getDatabasePath()): Database {
   ensureParentDirectory(databasePath);
@@ -275,6 +288,36 @@ export function openDaemonDatabase(databasePath = getDatabasePath()): Database {
     );
   `);
   ensureBatteryColumns(db);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS battery_strategy_commands (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      site_id TEXT NOT NULL,
+      battery_id TEXT NOT NULL,
+      intent_json TEXT NOT NULL,
+      status TEXT NOT NULL,
+      message TEXT,
+      recovery_required INTEGER NOT NULL DEFAULT 0,
+      cancelled INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_battery_strategy_commands_work
+    ON battery_strategy_commands (status, recovery_required, id);
+  `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS battery_economic_decisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      site_id TEXT NOT NULL,
+      battery_id TEXT NOT NULL,
+      trigger_kind TEXT NOT NULL,
+      stage TEXT NOT NULL,
+      decided_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      occurrences INTEGER NOT NULL DEFAULT 1,
+      repeat_key TEXT UNIQUE,
+      capture_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_battery_economic_decisions_last_seen
+    ON battery_economic_decisions (last_seen_at, id);
+  `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS meters (
       id TEXT PRIMARY KEY,
@@ -411,6 +454,7 @@ export function openDaemonDatabase(databasePath = getDatabasePath()): Database {
       FOREIGN KEY(site_id) REFERENCES sites(id)
     );
   `);
+  ensureIntervalPowerColumns(db, "p1_meter_samples");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_p1_meter_samples_site_period
     ON p1_meter_samples (site_id, period_start);
@@ -428,6 +472,7 @@ export function openDaemonDatabase(databasePath = getDatabasePath()): Database {
     );
   `);
   ensureBatteryPowerSampleColumns(db);
+  ensureIntervalPowerColumns(db, "battery_power_samples");
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_battery_power_samples_site_period
     ON battery_power_samples (site_id, period_start);
@@ -494,6 +539,16 @@ export function openDaemonDatabase(databasePath = getDatabasePath()): Database {
     ON solar_energy_provider_control_requests (status, requested_at, id);
   `);
   db.exec(`
+    CREATE TABLE IF NOT EXISTS solar_curtailments (
+      site_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      status TEXT NOT NULL,
+      retry_at TEXT,
+      PRIMARY KEY (site_id, provider_id)
+    );
+  `);
+  db.exec(`
     CREATE TABLE IF NOT EXISTS daemon_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       category TEXT NOT NULL DEFAULT 'generic',
@@ -521,6 +576,53 @@ export function insertDaemonLog(
       VALUES (?1, ?2, ?3, ?4)
     `,
   ).run(record.category, record.level, record.message, record.loggedAt);
+}
+
+/**
+ * Remove one batch of the oldest diagnostic rows. Economic decisions live
+ * in another table and have their own retention policy.
+ */
+export function pruneDaemonLogs(
+  db: Database,
+  now = new Date(),
+  {
+    maxRows = DAEMON_LOG_MAX_ROWS,
+    batchSize = DAEMON_LOG_PRUNE_BATCH_SIZE,
+  } = {},
+): number {
+  const ageCutoff = new Date(
+    now.getTime() - DAEMON_LOG_RETENTION_MS,
+  ).toISOString();
+  return db
+    .transaction(() => {
+      const boundary = db
+        .query<{ logged_at: string; id: number }, [number]>(`
+      SELECT logged_at, id
+      FROM daemon_logs
+      ORDER BY logged_at DESC, id DESC
+      LIMIT 1 OFFSET ?1
+    `)
+        .get(maxRows - 1);
+
+      // Keep at most maxRows rows and retain no rows older than the age
+      // cutoff. The ID orders events that share the same timestamp.
+      const cutoff =
+        boundary && boundary.logged_at >= ageCutoff
+          ? boundary
+          : { logged_at: ageCutoff, id: 0 };
+      return db
+        .query(`
+      DELETE FROM daemon_logs
+      WHERE id IN (
+        SELECT id FROM daemon_logs
+        WHERE (logged_at, id) < (?1, ?2)
+        ORDER BY logged_at ASC, id ASC
+        LIMIT ?3
+      )
+    `)
+        .run(cutoff.logged_at, cutoff.id, batchSize).changes;
+    })
+    .immediate();
 }
 
 export function readDaemonLogs(db: Database): DaemonLogRecord[] {
@@ -607,6 +709,7 @@ export function readDynamicPriceSources(
     exportDeduction:
       typeof row.export_deduction === "number" ? row.export_deduction : 0.13,
     config: parsePriceSourceConfig(row.config_json),
+    homeId: row.home_id,
     updatedAt: row.updated_at,
   }));
 }
@@ -732,6 +835,34 @@ export function readDynamicPriceSnapshot(
 
   const parsed = JSON.parse(row.price_json) as DynamicPriceSnapshotRecord;
   return { ...parsed, generatedAt: row.generated_at };
+}
+
+export function readCurrentDynamicPriceSamples(
+  db: Database,
+  siteId: string,
+): DynamicPriceSampleRecord[] {
+  const source = readDynamicPriceSources(db).find(
+    (entry) => entry.siteId === siteId,
+  );
+  const snapshot = readDynamicPriceSnapshot(db, siteId);
+
+  if (
+    !source ||
+    !snapshot ||
+    snapshot.sourceId !== source.id ||
+    snapshot.sourceUpdatedAt !== source.updatedAt ||
+    snapshot.provider !== source.provider
+  ) {
+    return [];
+  }
+
+  return snapshot.points.map((point) => ({
+    siteId,
+    periodStart: normalizePeriodStart(point.startsAt),
+    generatedAt: snapshot.generatedAt,
+    currency: point.currency,
+    importPrice: point.importPrice,
+  }));
 }
 
 export function readDynamicPriceSamples(
@@ -1045,6 +1176,21 @@ function ensureSolarEnergyProviderSampleColumns(db: Database): void {
         ELSE 1
       END
     `);
+  }
+}
+
+function ensureIntervalPowerColumns(
+  db: Database,
+  table: "p1_meter_samples" | "battery_power_samples",
+): void {
+  for (const column of ["covered_ms", "positive_watt_ms", "negative_watt_ms"]) {
+    if (
+      !db
+        .query(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?1`)
+        .get(column)
+    ) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} REAL;`);
+    }
   }
 }
 
@@ -1417,8 +1563,7 @@ export function readP1MeterSamples(
   const rows = db
     .query<P1MeterSampleRow, [string]>(
       `
-        SELECT site_id, meter_id, period_start, observed_at, power_w
-        FROM p1_meter_samples
+        SELECT * FROM p1_meter_samples
         WHERE site_id = ?1
         ORDER BY period_start ASC, meter_id ASC
       `,
@@ -1431,6 +1576,7 @@ export function readP1MeterSamples(
     periodStart: row.period_start,
     observedAt: row.observed_at,
     powerW: row.power_w,
+    ...mapIntervalPowerCoverage(row),
   }));
 }
 
@@ -1441,8 +1587,7 @@ export function readBatteryPowerSamples(
   const rows = db
     .query<BatteryPowerSampleRow, [string]>(
       `
-        SELECT site_id, battery_id, period_start, observed_at, power_w, soc_percent
-        FROM battery_power_samples
+        SELECT * FROM battery_power_samples
         WHERE site_id = ?1
         ORDER BY period_start ASC, battery_id ASC
       `,
@@ -1455,8 +1600,19 @@ export function readBatteryPowerSamples(
     periodStart: row.period_start,
     observedAt: row.observed_at,
     powerW: row.power_w,
+    ...mapIntervalPowerCoverage(row),
     socPercent: row.soc_percent,
   }));
+}
+
+function mapIntervalPowerCoverage(row: IntervalPowerRow) {
+  return typeof row.covered_ms !== "number"
+    ? {}
+    : {
+        coveredMs: row.covered_ms,
+        positiveWh: (row.positive_watt_ms ?? 0) / 3_600_000,
+        negativeWh: (row.negative_watt_ms ?? 0) / 3_600_000,
+      };
 }
 
 export function readBatteryStrategyHistory(
@@ -1796,6 +1952,25 @@ export function upsertManagedDeviceTelemetry(
   db: Database,
   telemetry: ManagedDeviceTelemetryRecord,
 ): void {
+  db.transaction(() => writeManagedDeviceTelemetry(db, telemetry)).immediate();
+}
+
+function writeManagedDeviceTelemetry(
+  db: Database,
+  telemetry: ManagedDeviceTelemetryRecord,
+): void {
+  const aggregate = telemetry.kind === "meter" || telemetry.kind === "battery";
+  const previous = aggregate
+    ? db
+        .query<DeviceTelemetryRow, [string]>(
+          "SELECT * FROM device_telemetry WHERE device_id = ?1",
+        )
+        .get(telemetry.deviceId)
+    : null;
+  const observedMs = Date.parse(telemetry.observedAt);
+  const previousMs = Date.parse(previous?.observed_at ?? "");
+  if (previous && observedMs <= previousMs) return;
+
   const normalizedState = telemetry.kind === "battery" ? null : telemetry.state;
 
   db.query(
@@ -1839,55 +2014,47 @@ export function upsertManagedDeviceTelemetry(
 
   const periodStart = getBucketPeriodStart(telemetry.observedAt);
 
-  if (telemetry.kind === "meter") {
-    db.query(
-      `
-        INSERT INTO p1_meter_samples (
-          site_id,
-          meter_id,
-          period_start,
-          observed_at,
-          power_w
-        ) VALUES (?1, ?2, ?3, ?4, ?5)
-        ON CONFLICT(site_id, meter_id, period_start) DO UPDATE SET
-          observed_at = excluded.observed_at,
-          power_w = excluded.power_w
-      `,
-    ).run(
-      telemetry.siteId,
-      telemetry.deviceId,
-      periodStart,
-      telemetry.observedAt,
-      telemetry.powerW,
-    );
-    deleteExpiredSamples(db, "p1_meter_samples");
-  }
+  if (aggregate) {
+    const intervalStartMs = Date.parse(periodStart);
+    const elapsedMs = observedMs - previousMs;
+    const lastPowerW = previous?.power_w;
+    const validSegment =
+      previous?.kind === telemetry.kind &&
+      previous.site_id === telemetry.siteId &&
+      typeof lastPowerW === "number" &&
+      Number.isFinite(lastPowerW) &&
+      telemetry.powerW !== null &&
+      Number.isFinite(telemetry.powerW) &&
+      elapsedMs <= MAX_POWER_READING_GAP_MS;
 
-  if (telemetry.kind === "battery") {
-    db.query(
-      `
-        INSERT INTO battery_power_samples (
-          site_id,
-          battery_id,
-          period_start,
-          observed_at,
-          power_w,
-          soc_percent
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        ON CONFLICT(site_id, battery_id, period_start) DO UPDATE SET
-          observed_at = excluded.observed_at,
-          power_w = excluded.power_w,
-          soc_percent = excluded.soc_percent
-      `,
-    ).run(
-      telemetry.siteId,
-      telemetry.deviceId,
+    // Hold the previous reading only through the next timely observation.
+    // Split a segment that crosses midnight or any other quarter boundary.
+    if (validSegment && previousMs < intervalStartMs) {
+      accumulateIntervalPower(
+        db,
+        telemetry,
+        getBucketPeriodStart(previous.observed_at),
+        previous.observed_at,
+        previous.soc_percent,
+        lastPowerW,
+        intervalStartMs - previousMs,
+      );
+    }
+    accumulateIntervalPower(
+      db,
+      telemetry,
       periodStart,
       telemetry.observedAt,
-      telemetry.powerW,
       telemetry.socPercent,
+      validSegment ? lastPowerW : 0,
+      validSegment ? observedMs - Math.max(previousMs, intervalStartMs) : 0,
     );
-    deleteExpiredSamples(db, "battery_power_samples");
+    deleteExpiredSamples(
+      db,
+      telemetry.kind === "battery"
+        ? "battery_power_samples"
+        : "p1_meter_samples",
+    );
   }
 
   if (telemetry.kind === "solar-energy-provider") {
@@ -1920,6 +2087,51 @@ export function upsertManagedDeviceTelemetry(
     );
     deleteExpiredSamples(db, "solar_energy_provider_samples");
   }
+}
+
+function accumulateIntervalPower(
+  db: Database,
+  device: ManagedDeviceTelemetryRecord,
+  periodStart: string,
+  observedAt: string,
+  socPercent: number | null,
+  powerW: number,
+  coveredMs: number,
+): void {
+  const battery = device.kind === "battery";
+  const table = battery ? "battery_power_samples" : "p1_meter_samples";
+  const idColumn = battery ? "battery_id" : "meter_id";
+  const positiveWattMs = Math.max(0, powerW) * coveredMs;
+  const negativeWattMs = Math.max(0, -powerW) * coveredMs;
+  // A new segment is at most 30 seconds; only accumulated buckets can
+  // cross the coverage threshold. NULL coverage denotes a legacy row.
+  db.query(`
+    INSERT INTO ${table} (
+      site_id, ${idColumn}, period_start, observed_at, power_w,
+      covered_ms, positive_watt_ms, negative_watt_ms${battery ? ", soc_percent" : ""}
+    ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7${battery ? ", ?8" : ""})
+    ON CONFLICT(site_id, ${idColumn}, period_start) DO UPDATE SET
+      observed_at = excluded.observed_at,
+      covered_ms = COALESCE(${table}.covered_ms, 0) + excluded.covered_ms,
+      positive_watt_ms = COALESCE(${table}.positive_watt_ms, 0) + excluded.positive_watt_ms,
+      negative_watt_ms = COALESCE(${table}.negative_watt_ms, 0) + excluded.negative_watt_ms,
+      power_w = CASE
+        WHEN COALESCE(${table}.covered_ms, 0) + excluded.covered_ms >= ${MIN_INTERVAL_COVERAGE_MS}
+        THEN (COALESCE(${table}.positive_watt_ms, 0) + excluded.positive_watt_ms
+          - COALESCE(${table}.negative_watt_ms, 0) - excluded.negative_watt_ms)
+          / (COALESCE(${table}.covered_ms, 0) + excluded.covered_ms)
+        ELSE NULL
+      END${battery ? ", soc_percent = excluded.soc_percent" : ""}
+  `).run(
+    device.siteId,
+    device.deviceId,
+    periodStart,
+    observedAt,
+    coveredMs,
+    positiveWattMs,
+    negativeWattMs,
+    ...(battery ? [socPercent] : []),
+  );
 }
 
 function getPeriodStartFromPeriodEnd(
@@ -1957,8 +2169,9 @@ function getBucketPeriodStart(timestamp: string): string {
     throw new Error(`Invalid sample timestamp: ${timestamp}`);
   }
 
-  const bucketMs = SAMPLE_PERIOD_MINUTES * 60 * 1_000;
-  return new Date(Math.floor(timestampMs / bucketMs) * bucketMs).toISOString();
+  return new Date(
+    Math.floor(timestampMs / SAMPLE_PERIOD_MS) * SAMPLE_PERIOD_MS,
+  ).toISOString();
 }
 
 function normalizePeriodStart(timestamp: string): string {

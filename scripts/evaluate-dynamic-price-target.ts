@@ -1,5 +1,5 @@
+import { Database } from "bun:sqlite";
 import {
-  openDaemonDatabase,
   readBatteries,
   readBatteryPowerSamples,
   readDynamicPriceSamples,
@@ -13,14 +13,25 @@ import {
 import {
   type CurrentExpectedSolarSurplus,
   type DynamicPriceTargetEstimate,
+  assessEconomicBatteryAction,
   estimateDynamicPriceTarget,
   estimateImportShortageDynamicTarget,
   resolveCurrentExpectedSolarSurplus,
+  replayEconomicBatteryAction,
 } from "../apps/daemon/src/dynamic-price-target";
-import { getStrategyTriggerAt } from "../apps/daemon/src/strategy-scheduler";
+import {
+  listEconomicDecisions,
+  readEconomicDecision,
+} from "../apps/daemon/src/economic-decision-log";
+import {
+  getProjectedEconomicActionExpiry,
+  getProjectedEconomicActionKind,
+  getStrategyTriggerAt,
+} from "../apps/daemon/src/strategy-scheduler";
 import type {
   BatteryManualState,
   BatteryStrategyPlanItem,
+  NormalizedBatteryInfo,
 } from "../packages/core/src/index";
 import {
   BatteryStrategyTriggerKind,
@@ -38,6 +49,8 @@ import {
   parseStringArg,
 } from "../packages/core/src/index";
 
+import { evaluateBatteryShadow } from "./evaluate-battery-shadow";
+
 // Script defaults sourced from shared algorithm constants
 const DEFAULT_DAYS = DEFAULT_DYNAMIC_PRICE_TARGET_EVALUATION_DAYS;
 const DEFAULT_BACKUP_RESERVE_MARGIN =
@@ -52,6 +65,11 @@ interface ScriptOptions {
   backupReserveMargin: number;
   date: string;
   markerPercentage: number | null;
+  listDecisions: boolean;
+  shadowOnly: boolean;
+  withMarker: boolean;
+  replayDecisionId: number | null;
+  shadowDecisionId: number | null;
   days: number;
   minimumSolarSurplusWOverride: number;
   powerW: number;
@@ -129,6 +147,11 @@ interface ProfileRow {
 export function parseArgs(args: string[]): ScriptOptions {
   let date = getCurrentLocalDate();
   let markerPercentage: number | null = null;
+  let listDecisions = false;
+  let shadowOnly = false;
+  let withMarker = false;
+  let replayDecisionId: number | null = null;
+  let shadowDecisionId: number | null = null;
   let days = DEFAULT_DAYS;
   let backupReserveMargin = DEFAULT_BACKUP_RESERVE_MARGIN;
   let minimumSolarSurplusWOverride = DEFAULT_MINIMUM_SOLAR_SURPLUS_W;
@@ -146,7 +169,49 @@ export function parseArgs(args: string[]): ScriptOptions {
   const verboseBlocks = new Set<VerboseBlock>();
 
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
+    const arg = args[index] ?? "";
+
+    if (arg === "--list-decisions") {
+      listDecisions = true;
+      continue;
+    }
+    if (arg === "--shadow-only") {
+      shadowOnly = true;
+      continue;
+    }
+    if (arg === "--with-marker") {
+      withMarker = true;
+      continue;
+    }
+    const replayArg = parseIntegerArg(
+      args,
+      index,
+      "--replay-decision",
+      (value) =>
+        !Number.isSafeInteger(value) || value <= 0
+          ? "--replay-decision must be a positive decision ID."
+          : null,
+    );
+    if (replayArg) {
+      replayDecisionId = replayArg.value;
+      index = replayArg.newIndex;
+      continue;
+    }
+
+    const shadowArg = parseIntegerArg(
+      args,
+      index,
+      "--shadow-decision",
+      (value) =>
+        !Number.isSafeInteger(value) || value <= 0
+          ? "--shadow-decision must be a positive decision ID."
+          : null,
+    );
+    if (shadowArg) {
+      shadowDecisionId = shadowArg.value;
+      index = shadowArg.newIndex;
+      continue;
+    }
 
     const daysArg = parseIntegerArg(args, index, "--days", (v) =>
       v <= 0 ? "--days must be a positive integer." : null,
@@ -294,9 +359,33 @@ export function parseArgs(args: string[]): ScriptOptions {
     throw new Error(`Unknown argument: ${arg}`);
   }
 
+  if (shadowOnly && !listDecisions) {
+    throw new Error("--shadow-only requires --list-decisions.");
+  }
+  if (withMarker && !listDecisions) {
+    throw new Error("--with-marker requires --list-decisions.");
+  }
+  if (listDecisions && replayDecisionId !== null) {
+    throw new Error(
+      "Use either --list-decisions or --replay-decision, not both.",
+    );
+  }
+  if (
+    shadowDecisionId !== null &&
+    (replayDecisionId !== null || listDecisions)
+  ) {
+    throw new Error(
+      "--shadow-decision cannot be combined with --list-decisions or --replay-decision.",
+    );
+  }
   return {
     date,
     markerPercentage,
+    listDecisions,
+    shadowOnly,
+    withMarker,
+    replayDecisionId,
+    shadowDecisionId,
     days,
     backupReserveMargin,
     powerW,
@@ -328,6 +417,10 @@ function printHelp(): void {
       "",
       "Usage:",
       "  bun run dynamic-price-target:evaluate",
+      "  bun run dynamic-price-target:evaluate -- --list-decisions [--shadow-only] [--with-marker] [--site=<site-id>]",
+      "  bun run dynamic-price-target:evaluate -- --replay-decision=<id>",
+      "  bun run dynamic-price-target:evaluate -- --shadow-decision=<id>",
+
       "  bun run dynamic-price-target:evaluate -- --strategy=delayed-charge-prep",
       "  bun run dynamic-price-target:evaluate -- --strategy=delayed-charging",
       "  bun run dynamic-price-target:evaluate -- --strategy=import-shortage",
@@ -350,15 +443,144 @@ function printHelp(): void {
   );
 }
 
+export function replayCapturedEconomicDecision(db: Database, id: number) {
+  const capture = readEconomicDecision(db, id);
+  if (!capture) {
+    throw new Error(`Economic decision ${id} is not in the retained log.`);
+  }
+  if (capture.snapshot && capture.snapshot.version !== 1) {
+    throw new Error(
+      `Economic decision ${id} uses an unsupported snapshot version.`,
+    );
+  }
+  const replay = capture.snapshot
+    ? replayEconomicBatteryAction(capture.snapshot)
+    : null;
+  return {
+    capture,
+    replay,
+    matches: JSON.stringify(replay) === JSON.stringify(capture.assessment),
+  };
+}
+
+function printCapturedEconomicDecision(db: Database, id: number): void {
+  const { capture, replay, matches } = replayCapturedEconomicDecision(db, id);
+  console.log(
+    `Captured decision ${id}: ${capture.triggerKind} / ${capture.stage} / ${capture.outcome} at ${formatTargetTime(capture.decidedAt)}`,
+  );
+  if (capture.reason) console.log(capture.reason);
+  if (replay === null) {
+    console.log("Screened out before projection; no model inputs to replay.");
+  } else {
+    const target =
+      replay.status === "selected"
+        ? ` ${replay.targetPercent}% until ${formatTargetTime(new Date(replay.expiresAtMs).toISOString())}`
+        : "";
+    console.log(
+      `Replay from captured inputs: ${replay.status}${target} (${matches ? "matches" : "differs from"} recorded assessment).`,
+    );
+  }
+  if (!matches) {
+    throw new Error(
+      `Economic decision ${id} did not reproduce the recorded assessment.`,
+    );
+  }
+}
+
+function printShadowComparison(db: Database, decisionId: number): void {
+  const report = evaluateBatteryShadow(db, decisionId);
+  const localTime = (ms: number) =>
+    formatTargetTime(new Date(ms).toISOString());
+  if (report.status === "unavailable") {
+    console.log(`Shadow decision ${decisionId}: ${report.reason}`);
+    if (report.gapAtMs !== undefined)
+      console.log(`First gap: ${localTime(report.gapAtMs)}`);
+    return;
+  }
+  console.log(
+    `Shadow decision ${decisionId}: ${report.strategy} / ${report.outcome}`,
+  );
+  if (report.decisionReason) console.log(report.decisionReason);
+  console.log(
+    `Matched window: ${localTime(report.startMs)} – ${localTime(report.endMs)} (${report.status}); captured horizon ends ${localTime(report.plannedEndMs)}.`,
+  );
+  if (report.gapAtMs !== null)
+    console.log(`First gap: ${localTime(report.gapAtMs)}`);
+  console.log(
+    `Recorded operating mode: ${report.observedMode}; reserve: ${report.reserveSocPercent.toFixed(1)}%; meter(s): ${report.meterIds.join(", ")}.`,
+  );
+  const outcomes = [
+    ["Projected self-consumption", report.baseline],
+    ["Projected candidate", report.candidate],
+    ["Observed (sample estimate)", report.observed],
+  ] as const;
+  console.table(
+    outcomes.flatMap(([label, row]) =>
+      row === null
+        ? []
+        : [
+            {
+              outcome: label,
+              "import Wh": row.gridImportWh.toFixed(1),
+              "export Wh": row.gridExportWh.toFixed(1),
+              "battery throughput Wh": row.batteryThroughputWh.toFixed(1),
+              "bill cost EUR": row.billCostEur.toFixed(3),
+              "minimum SoC %": row.minimumSocPercent.toFixed(1),
+              "end SoC %": row.endSocPercent.toFixed(1),
+              "solar spill Wh": row.solarSpillWh?.toFixed(1) ?? "unavailable",
+            },
+          ],
+    ),
+  );
+  console.log(
+    "Observed energy is estimated from retained power readings and priced at captured tariffs. Differences are not measured savings.",
+  );
+}
+
 function main() {
   const options = parseArgs(process.argv.slice(2));
   const profileRows: ProfileRow[] = [];
   const totalStartedAt = performance.now();
-  const db = measureProfile(profileRows, "open database + schema", () =>
-    openDaemonDatabase(getDatabasePath()),
+  const db = measureProfile(
+    profileRows,
+    "open read-only database",
+    () => new Database(getDatabasePath(), { readonly: true }),
   );
-
   try {
+    if (options.listDecisions) {
+      const decisions = listEconomicDecisions(
+        db,
+        options.siteId,
+        options.shadowOnly ? "shadow" : null,
+        options.withMarker,
+      );
+      console.table(
+        decisions.map((record) => ({
+          id: record.id,
+          site: record.siteId,
+          battery: record.batteryId,
+          strategy: record.triggerKind,
+          stage: record.stage,
+          outcome: record.outcome,
+          marker: record.markerAt ? formatTargetTime(record.markerAt) : null,
+          time: formatTargetTime(record.decidedAt),
+          occurrences: record.occurrences,
+        })),
+      );
+      return;
+    }
+    if (options.replayDecisionId !== null) {
+      printCapturedEconomicDecision(db, options.replayDecisionId);
+      return;
+    }
+    if (options.shadowDecisionId !== null) {
+      printShadowComparison(db, options.shadowDecisionId);
+      return;
+    }
+    console.log(
+      "Hindsight evaluation: uses retained forecast and price revisions, which may have changed since the decision time.",
+    );
+
     const sites = measureProfile(profileRows, "read sites", () =>
       readSites(db).filter((site) =>
         options.siteId === null ? true : site.id === options.siteId,
@@ -427,13 +649,13 @@ function createEvaluationOptions(
 function evaluateSite(
   siteId: string,
   options: EvaluationOptions,
-  db: ReturnType<typeof openDaemonDatabase>,
+  db: Database,
   profileRows: ProfileRow[],
 ): void {
   const batteries = measureProfile(
     profileRows,
     `read batteries ${siteId}`,
-    () => readBatteries(db, siteId),
+    () => readBatteries(db).filter((battery) => battery.siteId === siteId),
   );
   const telemetry = measureProfile(profileRows, "read telemetry", () =>
     readManagedDeviceTelemetry(db),
@@ -478,14 +700,15 @@ function evaluateSite(
     siteId,
   );
 
-  if (batteries.length === 0) {
+  const firstBattery = batteries[0];
+  if (!firstBattery) {
     console.log(`\nSite ${siteId}: no batteries found.`);
     return;
   }
 
   const syntheticItem = createSyntheticPlanItem({
     action: options.action,
-    battery: batteries[0],
+    battery: firstBattery,
     powerW: options.powerW,
     strategyTriggerKind: options.strategyTriggerKind,
   });
@@ -508,6 +731,15 @@ function evaluateSite(
         referenceTime,
       }),
   );
+  if (
+    options.strategyTriggerKind === BatteryStrategyTriggerKind.ImportShortage &&
+    selectedMarkerTime === null
+  ) {
+    console.log(
+      `\nSite ${siteId}: no Import shortage price marker at the reference time; no action.`,
+    );
+    return;
+  }
   const candidateDays = measureProfile(profileRows, "get candidate days", () =>
     getCandidateDaysFromBatterySamples(
       batteryPowerSamples,
@@ -528,10 +760,8 @@ function evaluateSite(
       (entry) => entry.kind === "battery" && entry.deviceId === battery.id,
     );
 
-    if (
-      batteryTelemetry?.capacityWh === null ||
-      batteryTelemetry?.capacityWh === undefined
-    ) {
+    const capacityWh = batteryTelemetry?.capacityWh;
+    if (capacityWh === null || capacityWh === undefined) {
       console.log(
         `${site?.name ?? siteId} (${siteId}) | ${battery.name} (${battery.id}) | capacity unavailable`,
       );
@@ -545,8 +775,13 @@ function evaluateSite(
       powerW: options.powerW,
       strategyTriggerKind: options.strategyTriggerKind,
     });
-    const sample = {
-      capacityWh: batteryTelemetry.capacityWh,
+    const batterySample = getBatterySampleAt(
+      batteryPowerSamples,
+      battery.id,
+      referenceTime,
+    );
+    const sample: NormalizedBatteryInfo = {
+      capacityWh,
       currentW: null,
       manualChargeTargetSoc: battery.manualChargeTargetSoc,
       manualDischargeTargetSoc: battery.manualDischargeTargetSoc,
@@ -555,22 +790,66 @@ function evaluateSite(
       manualTargetSoc: battery.manualTargetSoc,
       model: battery.model,
       name: battery.name,
-      socPercent:
-        options.markerPercentage ??
-        getBatterySocAt(batteryPowerSamples, battery.id, referenceTime),
+      socPercent: options.markerPercentage ?? batterySample?.socPercent ?? null,
       status: battery.status,
       strategyMode: "manual",
     };
+    const economicKind = getProjectedEconomicActionKind(batterySyntheticItem);
+    if (economicKind) {
+      const observedAt =
+        options.markerPercentage !== null
+          ? referenceTime
+          : new Date(batterySample?.observedAt ?? "");
+      const expiresAt = selectedMarkerTime
+        ? getProjectedEconomicActionExpiry(
+            batterySyntheticItem,
+            selectedMarkerTime,
+            referenceTime,
+          )
+        : null;
+      if (expiresAt) {
+        const assessment = assessEconomicBatteryAction({
+          battery,
+          batteryPowerSamples,
+          dynamicPriceSamples,
+          exportDeduction: normalizedImportExportSpread,
+          expiresAt,
+          kind: economicKind,
+          now: referenceTime,
+          observedAt,
+          p1MeterSamples,
+          sample,
+          solarEnergyProviderSamples,
+          solarForecastSamples,
+        });
+        if (assessment.status === "selected") {
+          console.log(
+            `Economic gate for ${battery.id}: target ${assessment.targetPercent}% until ${formatTargetTime(assessment.expiresAt.toISOString())}`,
+          );
+        } else {
+          console.log(
+            `Economic gate for ${battery.id}: ${assessment.status}; no automatic action.`,
+          );
+        }
+      } else {
+        console.log(
+          `Economic gate for ${battery.id}: no eligible marker in the current quarter; no automatic action.`,
+        );
+      }
+      console.log("Legacy estimate below is diagnostic only.");
+    }
+
     dynamicPriceTargetEstimate = measureProfile(
       profileRows,
       `estimate ${options.strategyTriggerKind} ${battery.id}`,
       () =>
         options.strategyTriggerKind ===
-        BatteryStrategyTriggerKind.ImportShortage
+          BatteryStrategyTriggerKind.ImportShortage &&
+        selectedMarkerTime !== null
           ? estimateImportShortageDynamicTarget({
               battery,
               batteryPowerSamples,
-              lowPriceMarkerTime: selectedMarkerTime ?? referenceTime,
+              lowPriceMarkerTime: selectedMarkerTime,
               now: referenceTime,
               p1MeterSamples,
               sample,
@@ -621,7 +900,7 @@ function evaluateSite(
         action: options.action,
         battery,
         batteryId: battery.id,
-        capacityWh: batteryTelemetry.capacityWh,
+        capacityWh,
         candidateDays,
         dynamicPriceTargetEstimate,
         dynamicPriceSamples,
@@ -768,11 +1047,11 @@ function getDayKey(timestamp: string): string {
   return timestamp.slice(0, 10);
 }
 
-function getBatterySocAt(
+function getBatterySampleAt(
   samples: ReturnType<typeof readBatteryPowerSamples>,
   batteryId: string,
   markerAt: Date,
-): number | null {
+): (typeof samples)[number] | null {
   const markerMs = markerAt.getTime();
 
   for (let index = samples.length - 1; index >= 0; index -= 1) {
@@ -784,11 +1063,17 @@ function getBatterySocAt(
 
     const sampleMs = new Date(sample.periodStart).getTime();
 
-    if (Number.isNaN(sampleMs) || sampleMs > markerMs) {
+    const observedMs = Date.parse(sample.observedAt);
+    if (
+      !Number.isFinite(sampleMs) ||
+      sampleMs > markerMs ||
+      !Number.isFinite(observedMs) ||
+      observedMs > markerMs
+    ) {
       continue;
     }
 
-    return sample.socPercent;
+    return sample;
   }
 
   return null;
@@ -997,7 +1282,7 @@ function printCurrentEstimateSummary(input: EvaluationContext): void {
         "Historical periods used": String(
           input.dynamicPriceTargetEstimate.historyStats.historicalPeriodsUsed,
         ),
-        "Same-weekday periods used": String(
+        "Reference-weekday periods used": String(
           input.dynamicPriceTargetEstimate.historyStats.sameWeekdayPeriodsUsed,
         ),
         "Time slots modelled": String(

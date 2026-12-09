@@ -8,6 +8,35 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+test("Indevolt restores self-consumption after a rejected manual target write", async () => {
+  const writes: Array<{ t: number; v: number[] }> = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const config = new URL(String(input)).searchParams.get("config");
+    const write = JSON.parse(config ?? "");
+    writes.push(write);
+    return Response.json({ result: write.t !== 47017 });
+  }) as typeof fetch;
+
+  await expect(
+    createBatteryPlugin(buildBattery()).setStrategy({
+      strategyMode: "manual",
+      manualState: "charging",
+      manualPowerW: 1200,
+      manualChargeTargetSoc: 99.05,
+      manualDischargeTargetSoc: null,
+      manualTargetSoc: 99.05,
+    }),
+  ).rejects.toThrow("Battery control request was rejected");
+
+  expect(writes).toMatchObject([
+    { t: 47005, v: [4] },
+    { t: 47015 },
+    { t: 47016, v: [1200] },
+    { t: 47017, v: [99] },
+    { t: 47005, v: [1] },
+  ]);
+});
+
 test("Indevolt battery connection errors include the telemetry endpoint", async () => {
   globalThis.fetch = (async () => {
     throw new Error("connection refused");

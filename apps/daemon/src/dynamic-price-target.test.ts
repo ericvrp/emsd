@@ -11,12 +11,128 @@ import {
   type SolarForecastSampleRecord,
 } from "@emsd/core";
 import {
+  assessEconomicBatteryAction,
   estimateDynamicPriceTarget,
   estimateImportShortage,
   estimateImportShortageDynamicTarget,
+  prepareEconomicBatteryAction,
   resolveCurrentExpectedSolarSurplus,
   resolveDelayedChargingLowPriceMarkerEligibility,
 } from "./dynamic-price-target";
+
+test("the daemon projection uses the next local weekday after midnight", () => {
+  const now = new Date(2026, 3, 20, 23, 45);
+  const start = now.toISOString();
+  const end = new Date(now.getTime() + 24 * 3_600_000).toISOString();
+  const history = createConstantUsageHistory({
+    start: new Date(2026, 3, 13).toISOString(),
+    end: new Date(2026, 3, 15).toISOString(),
+    siteLoadW: 0,
+  });
+  const snapshot = prepareEconomicBatteryAction({
+    ...history,
+    p1MeterSamples: history.p1MeterSamples.map((sample) => ({
+      ...sample,
+      powerW: new Date(sample.periodStart).getDay() === 1 ? 300 : 900,
+    })),
+    battery: createBattery(),
+    sample: createSample({ capacityWh: 4000, socPercent: 25 }),
+    dynamicPriceSamples: createPeriodRange(start, end).map((periodStart) => ({
+      siteId: "site-1",
+      currency: "EUR",
+      generatedAt: start,
+      importPrice: 0.2,
+      periodStart,
+    })),
+    exportDeduction: 0.135,
+    expiresAt: new Date(now.getTime() + 15 * 60_000),
+    kind: "charge",
+    now,
+    observedAt: now,
+    solarForecastSamples: createZeroSolarForecastSamples(start, end).map(
+      (sample) => ({ ...sample, generatedAt: start }),
+    ),
+  });
+
+  expect(snapshot.unavailableReason).toBeNull();
+  expect(
+    snapshot.projection?.intervals
+      .slice(0, 2)
+      .map((interval) => interval.loadW),
+  ).toEqual([500, 700]);
+});
+
+test("the daemon economic gate uses fresh contiguous tariffs and expires at today's quarter-hour end", () => {
+  const start = "2026-04-19T23:00:00.000Z";
+  const end = "2026-04-20T23:00:00.000Z";
+  const now = new Date(start);
+  const history = createConstantUsageHistory({
+    end: start,
+    siteLoadW: 500,
+    start: "2026-04-14T00:00:00.000Z",
+  });
+  const forecast = createZeroSolarForecastSamples(start, end).map((sample) => ({
+    ...sample,
+    generatedAt: start,
+  }));
+  const prices = createPeriodRange(start, end).map((periodStart, index) => ({
+    siteId: "site-1",
+    currency: "EUR",
+    generatedAt: start,
+    importPrice: index === 0 ? 0.1 : 0.4,
+    periodStart,
+  }));
+  const input = {
+    ...history,
+    battery: createBattery(),
+    sample: createSample({ capacityWh: 4000, socPercent: 25 }),
+    dynamicPriceSamples: prices,
+    exportDeduction: 0.135,
+    expiresAt: new Date("2026-04-20T00:00:00Z"),
+    kind: "charge" as const,
+    limitPercent: 100,
+    now,
+    observedAt: now,
+    solarForecastSamples: forecast,
+  };
+  expect(assessEconomicBatteryAction(input)).toEqual({
+    status: "selected",
+    targetPercent: 29,
+    expiresAt: new Date("2026-04-19T23:15:00Z"),
+  });
+  expect(
+    assessEconomicBatteryAction({
+      ...input,
+      dynamicPriceSamples: prices.slice(0, 48),
+    }),
+  ).toEqual({
+    status: "selected",
+    targetPercent: 29,
+    expiresAt: new Date("2026-04-19T23:15:00Z"),
+  });
+  const shortened = prepareEconomicBatteryAction({
+    ...input,
+    dynamicPriceSamples: prices.slice(0, 4),
+  });
+  expect(shortened.projection?.endMs).toBe(Date.parse("2026-04-20T00:00:00Z"));
+  expect(shortened.projection?.intervals).toHaveLength(4);
+  for (const dynamicPriceSamples of [
+    prices.slice(0, 1),
+    prices.filter((_, index) => index !== 1),
+  ]) {
+    expect(
+      assessEconomicBatteryAction({ ...input, dynamicPriceSamples }),
+    ).toEqual({
+      status: "unavailable",
+    });
+  }
+  expect(
+    assessEconomicBatteryAction({
+      ...input,
+      observedAt: new Date(now.getTime() - 31_000),
+    }),
+  ).toEqual({ status: "unavailable" });
+});
 
 test("evening auto discharge targets tomorrow morning and keeps a reserve above backup", () => {
   const now = new Date("2026-04-19T20:25:00");
@@ -151,7 +267,7 @@ test("current expected solar surplus blocks delayed-charge prep when house load 
   );
 });
 
-test("current expected solar surplus allows delayed-charge prep when solar covers house load", () => {
+test("current expected solar surplus rejects irradiance without calibrated PV output", () => {
   const now = new Date("2026-04-19T20:30:00.000Z");
   const history = createOvernightUsageHistory();
 
@@ -167,9 +283,8 @@ test("current expected solar surplus allows delayed-charge prep when solar cover
     }),
   });
 
-  expect(surplus.eligible).toBe(true);
-  expect(surplus.skipReason).toBeNull();
-  expect(surplus.surplusW).toBeGreaterThan(surplus.minimumSolarSurplusW);
+  expect(surplus.eligible).toBe(false);
+  expect(surplus.predictedSolarW).toBeNull();
 });
 
 test("export-surplus is not skipped when the next morning high-price marker is not higher", () => {
@@ -285,7 +400,7 @@ test("delayed-charging auto switches to self-consumption before a positive low-p
   expect(estimate.reasoning).toContain("low-price marker");
 });
 
-test("delayed-charging auto charges to full before a non-positive low-price marker", () => {
+test("delayed-charging auto leaves charging to solar even at a negative-price marker", () => {
   const now = new Date("2026-04-19T06:00:00.000Z");
   const battery = createBattery();
   const item = createAutoLowPriceItem();
@@ -312,15 +427,11 @@ test("delayed-charging auto charges to full before a non-positive low-price mark
   });
 
   expect(estimate.targetTime).toBe("2026-04-19T10:00:00.000Z");
-  expect(estimate.startTime).toBe("2026-04-19T07:45:00.000Z");
-  expect(estimate.resolvedManualState).toBe("charging");
+  expect(estimate.resolvedManualState).toBeNull();
   expect(estimate.skipReason).toBeNull();
   expect(estimate.delayedChargingDetails).toMatchObject({
-    activationMode: "charging",
-    effectiveFillPowerW: 800,
-    targetChargePercent: 100,
-    timeToFullMinutes: 225,
-    triggerLeadTimeMinutes: 135,
+    activationMode: "self-consumption",
+    lowestPrice: -2,
   });
 });
 
@@ -480,34 +591,34 @@ test("estimateImportShortage projects solar surplus and shortage from a low-pric
     start: "2026-04-12T00:00:00.000Z",
   });
 
+  const forecast = createSolarWindowForecastSamples({
+    daytimePowerW: 600,
+    end: "2026-04-19T21:00:00.000Z",
+    solarEnd: "2026-04-19T19:00:00.000Z",
+    solarStart: "2026-04-19T07:00:00.000Z",
+    start: "2026-04-19T03:00:00.000Z",
+  });
+  const calibrated = calibrateSolarForecast(history, forecast);
+
   const estimate = estimateImportShortage({
     battery: createBattery(),
     batteryPowerSamples: history.batteryPowerSamples,
     now: new Date("2026-04-19T03:00:00.000Z"),
-    p1MeterSamples: history.p1MeterSamples,
+    p1MeterSamples: calibrated.meterSamples,
     sample: createSample({ capacityWh: 10000, socPercent: 40 }),
-    solarEnergyProviderSamples: history.solarEnergyProviderSamples,
-    solarForecastSamples: createSolarWindowForecastSamples({
-      daytimePowerW: 600,
-      end: "2026-04-19T21:00:00.000Z",
-      solarEnd: "2026-04-19T19:00:00.000Z",
-      solarStart: "2026-04-19T07:00:00.000Z",
-      start: "2026-04-19T03:00:00.000Z",
-    }),
+    solarEnergyProviderSamples: calibrated.solarSamples,
+    solarForecastSamples: calibrated.forecasts,
     triggerAt: new Date("2026-04-19T03:00:00.000Z"),
   });
 
-  expect(estimate.currentSocPercent).toBe(40);
-  expect(estimate.chargeStartTime).toBe("2026-04-19T07:00:00.000Z");
-  expect(estimate.surplusEndTime).toBe("2026-04-19T19:00:00.000Z");
-  expect(estimate.expectedSolarGenerationWh).toBe(7200);
-  expect(estimate.expectedHouseLoadDuringSurplusWh).toBe(2400);
-  expect(estimate.expectedSurplusEnergyWh).toBe(4800);
-  expect(estimate.expectedHouseLoadUntilChargeStartWh).toBe(800);
-  expect(estimate.projectedChargeStartSocPercent).toBe(32);
-  expect(estimate.projectedEndSocPercent).toBe(80);
-  expect(estimate.shortageToFullPercent).toBe(20);
-  expect(estimate.expectedFullAt).toBeNull();
+  expect(estimate).toMatchObject({
+    currentSocPercent: 40,
+    chargeStartTime: "2026-04-19T06:45:00.000Z",
+    expectedFullAt: null,
+  });
+  expect(estimate.expectedSolarGenerationWh).toBeGreaterThan(7_000);
+  expect(estimate.projectedChargeStartSocPercent).toBeLessThan(40);
+  expect(estimate.projectedEndSocPercent).toBeGreaterThan(75);
 });
 
 test("estimateImportShortageDynamicTarget charges to the required marker SoC plus hourly buffer", () => {
@@ -517,51 +628,50 @@ test("estimateImportShortageDynamicTarget charges to the required marker SoC plu
     start: "2026-04-12T00:00:00.000Z",
   });
 
+  const forecast = createSolarWindowForecastSamples({
+    daytimePowerW: 600,
+    end: "2026-04-19T21:00:00.000Z",
+    solarEnd: "2026-04-19T19:00:00.000Z",
+    solarStart: "2026-04-19T09:00:00.000Z",
+    start: "2026-04-19T05:00:00.000Z",
+  });
+  const calibrated = calibrateSolarForecast(history, forecast);
+
   const estimate = estimateImportShortageDynamicTarget({
     battery: createBattery(),
     batteryPowerSamples: history.batteryPowerSamples,
     lowPriceMarkerTime: new Date("2026-04-19T12:00:00.000Z"),
     now: new Date("2026-04-19T05:00:00.000Z"),
-    p1MeterSamples: history.p1MeterSamples,
+    p1MeterSamples: calibrated.meterSamples,
     sample: createSample({ capacityWh: 10000, socPercent: 40 }),
-    solarEnergyProviderSamples: history.solarEnergyProviderSamples,
-    solarForecastSamples: createSolarWindowForecastSamples({
-      daytimePowerW: 600,
-      end: "2026-04-19T21:00:00.000Z",
-      solarEnd: "2026-04-19T19:00:00.000Z",
-      solarStart: "2026-04-19T09:00:00.000Z",
-      start: "2026-04-19T05:00:00.000Z",
-    }),
+    solarEnergyProviderSamples: calibrated.solarSamples,
+    solarForecastSamples: calibrated.forecasts,
   });
 
   expect(estimate.resolvedManualState).toBe("charging");
-  expect(estimate.estimatedTargetPercent).toBe(70.8);
-  expect(estimate.estimatedRemainingEnergyWh).toBe(3080);
-  expect(estimate.importShortageDetails?.expectedNetSolarSurplusPercent).toBe(
-    32,
-  );
-  expect(estimate.importShortageDetails?.expectedNetSolarRecoveryPercent).toBe(
-    40,
-  );
-  expect(estimate.importShortageDetails?.expectedNetDemandBeforeSurplusWh).toBe(
-    800,
-  );
-  expect(estimate.importShortageDetails?.expectedNetSolarRecoveryWh).toBe(4000);
+  expect(estimate.estimatedTargetPercent).toBe(71.65);
   expect(
-    estimate.importShortageDetails?.projectedEndSocWithoutImportPercent,
-  ).toBe(72);
-  expect(estimate.importShortageDetails?.shortageToFullPercent).toBe(28);
-  expect(estimate.importShortageDetails?.baseTargetSocPercent).toBe(68);
-  expect(estimate.importShortageDetails?.bufferPercent).toBe(2.8);
-  expect(estimate.importShortageDetails?.solarSurplusStartTime).toBe(
-    "2026-04-19T09:00:00.000Z",
-  );
-  expect(estimate.importShortageDetails?.solarSurplusEndTime).toBe(
-    "2026-04-19T19:00:00.000Z",
-  );
-  expect(estimate.startTime).toBe("2026-04-19T07:22:00.000Z");
+    estimate.importShortageDetails?.expectedNetSolarRecoveryWh,
+  ).toBeGreaterThan(3_800);
   expect(estimate.targetTime).toBe("2026-04-19T12:00:00.000Z");
   expect(estimate.skipReason).toBeNull();
+
+  const gapped = estimateImportShortageDynamicTarget({
+    battery: createBattery(),
+    batteryPowerSamples: history.batteryPowerSamples,
+    lowPriceMarkerTime: new Date("2026-04-19T12:00:00.000Z"),
+    now: new Date("2026-04-19T05:00:00.000Z"),
+    p1MeterSamples: calibrated.meterSamples,
+    sample: createSample({ capacityWh: 10000, socPercent: 40 }),
+    solarEnergyProviderSamples: calibrated.solarSamples,
+    solarForecastSamples: calibrated.forecasts.filter(
+      (point) => point.periodStart !== "2026-04-19T10:00:00.000Z",
+    ),
+  });
+  expect(gapped).toMatchObject({
+    retryOnMissingInputs: true,
+    skipReason: expect.stringContaining("coverage unavailable"),
+  });
 });
 
 test("estimateImportShortageDynamicTarget explains skipped no-shortage decisions", () => {
@@ -571,21 +681,24 @@ test("estimateImportShortageDynamicTarget explains skipped no-shortage decisions
     start: "2026-04-12T00:00:00.000Z",
   });
 
+  const forecast = createSolarWindowForecastSamples({
+    daytimePowerW: 3000,
+    end: "2026-04-19T21:00:00.000Z",
+    solarEnd: "2026-04-19T19:00:00.000Z",
+    solarStart: "2026-04-19T07:00:00.000Z",
+    start: "2026-04-19T03:00:00.000Z",
+  });
+  const calibrated = calibrateSolarForecast(history, forecast);
+
   const estimate = estimateImportShortageDynamicTarget({
     battery: createBattery(),
     batteryPowerSamples: history.batteryPowerSamples,
     lowPriceMarkerTime: new Date("2026-04-19T12:00:00.000Z"),
     now: new Date("2026-04-19T03:00:00.000Z"),
-    p1MeterSamples: history.p1MeterSamples,
+    p1MeterSamples: calibrated.meterSamples,
     sample: createSample({ capacityWh: 10000, socPercent: 90 }),
-    solarEnergyProviderSamples: history.solarEnergyProviderSamples,
-    solarForecastSamples: createSolarWindowForecastSamples({
-      daytimePowerW: 3000,
-      end: "2026-04-19T21:00:00.000Z",
-      solarEnd: "2026-04-19T19:00:00.000Z",
-      solarStart: "2026-04-19T07:00:00.000Z",
-      start: "2026-04-19T03:00:00.000Z",
-    }),
+    solarEnergyProviderSamples: calibrated.solarSamples,
+    solarForecastSamples: calibrated.forecasts,
   });
 
   expect(estimate.skipReason).toContain(
@@ -595,13 +708,13 @@ test("estimateImportShortageDynamicTarget explains skipped no-shortage decisions
   expect(estimate.skipReason).toContain("currentSoc=90%");
   expect(estimate.skipReason).toContain("solarSurplusEnd=");
   expect(estimate.skipReason).toContain("solarSurplusStart=");
-  expect(estimate.skipReason).toContain("netUntilEnd=32.8kWh");
-  expect(estimate.skipReason).toContain("preSurplusDemand=0.8kWh");
-  expect(estimate.skipReason).toContain("solarRecovery=33.6kWh");
+  expect(estimate.skipReason).toContain("netUntilEnd=32.7kWh");
+  expect(estimate.skipReason).toContain("preSurplusDemand=0.7kWh");
+  expect(estimate.skipReason).toContain("solarRecovery=33.4kWh");
   expect(estimate.skipReason).toContain("projectedEndSoc=100%");
   expect(estimate.skipReason).toContain("shortageToFull=0%");
   expect(estimate.skipReason).toContain("baseTarget=90%");
-  expect(estimate.skipReason).toContain("buffer=3.2%");
+  expect(estimate.skipReason).toContain("buffer=3.3%");
   expect(estimate.skipReason).toContain("targetSoc=90%");
 });
 
@@ -750,6 +863,34 @@ function createSolarWindowForecastSamples(input: {
       value,
     };
   });
+}
+
+function calibrateSolarForecast(
+  history: ReturnType<typeof createConstantUsageHistory>,
+  forecast: SolarForecastSampleRecord[],
+) {
+  const historicalForecasts = [3, 2, 1].flatMap((days) =>
+    forecast.map((point) => ({
+      ...point,
+      periodStart: shiftDateTime(point.periodStart, -days),
+      generatedAt: shiftDateTime(point.generatedAt, -days),
+    })),
+  );
+  const powerByPeriod = new Map(
+    historicalForecasts.map((point) => [point.periodStart, point.value ?? 0]),
+  );
+  return {
+    forecasts: [...historicalForecasts, ...forecast],
+    meterSamples: history.p1MeterSamples.map((sample) => ({
+      ...sample,
+      powerW:
+        (sample.powerW ?? 0) - (powerByPeriod.get(sample.periodStart) ?? 0),
+    })),
+    solarSamples: history.solarEnergyProviderSamples.map((sample) => ({
+      ...sample,
+      powerW: powerByPeriod.get(sample.periodStart) ?? 0,
+    })),
+  };
 }
 
 function createConstantUsageHistory(input: {

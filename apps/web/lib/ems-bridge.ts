@@ -1,9 +1,9 @@
-import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type BatteryPowerSampleRecord,
+  type BatteryStrategyCommandStatus,
   type BatteryStrategyPlanRecord,
   type BulkDiscoveryAddResult,
   type DaemonLogRecord,
@@ -22,10 +22,15 @@ import {
   type WeatherForecastSourceRecord,
   getRepoRoot as resolveRepoRoot,
 } from "@emsd/core";
+import {
+  BridgeProcessLimitError,
+  runBridgeProcess,
+} from "./ems-bridge-process";
 import type { DiscoveredDevice } from "./discovery-proof";
 
 const repoRootPath = resolveRepoRoot();
-const BRIDGE_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+const BRIDGE_TIMEOUT_MS = 30_000;
+const DISCOVERY_BRIDGE_TIMEOUT_MS = 90_000;
 const daemonEnvFilePath = join(repoRootPath, "apps", "daemon", ".env");
 
 interface BridgeSuccess<T> {
@@ -39,11 +44,6 @@ interface BridgeFailure {
 }
 
 type BridgeResponse<T> = BridgeSuccess<T> | BridgeFailure;
-
-interface BridgeProcessResult {
-  stderr: string;
-  stdout: string;
-}
 
 export type {
   BatteryPowerSampleRecord,
@@ -80,12 +80,25 @@ async function runBridge<T>(
           JSON.stringify(input),
           outputFilePath,
         ],
-        shouldForwardBridgeStderr(action),
+        {
+          cwd: repoRootPath,
+          env: buildBridgeEnv(),
+          forwardStderr: action === "discover",
+          timeoutMs:
+            action === "discover"
+              ? DISCOVERY_BRIDGE_TIMEOUT_MS
+              : BRIDGE_TIMEOUT_MS,
+        },
       );
 
       stdout = result.stdout;
       stderr = result.stderr;
     } catch (error) {
+      if (error instanceof BridgeProcessLimitError) {
+        throw new Error(`Bridge action '${action}': ${error.message}`, {
+          cause: error,
+        });
+      }
       stdout =
         typeof (error as { stdout?: unknown }).stdout === "string"
           ? (error as { stdout: string }).stdout
@@ -130,100 +143,6 @@ async function runBridge<T>(
   } finally {
     rmSync(tempDirectoryPath, { recursive: true, force: true });
   }
-}
-
-function runBridgeProcess(
-  args: string[],
-  forwardStderr: boolean,
-): Promise<BridgeProcessResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("bun", args, {
-      cwd: repoRootPath,
-      env: buildBridgeEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let settled = false;
-
-    const finishWithError = (
-      error: Error & { stderr?: string; stdout?: string },
-    ) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      error.stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      error.stderr = Buffer.concat(stderrChunks).toString("utf8");
-      reject(error);
-    };
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBytes += chunk.length;
-
-      if (stdoutBytes > BRIDGE_MAX_BUFFER_BYTES) {
-        child.kill();
-        finishWithError(new Error("Bridge stdout exceeded max buffer."));
-        return;
-      }
-
-      stdoutChunks.push(chunk);
-    });
-
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrBytes += chunk.length;
-
-      if (stderrBytes > BRIDGE_MAX_BUFFER_BYTES) {
-        child.kill();
-        finishWithError(new Error("Bridge stderr exceeded max buffer."));
-        return;
-      }
-
-      stderrChunks.push(chunk);
-
-      if (forwardStderr) {
-        process.stderr.write(chunk);
-      }
-    });
-
-    child.once("error", (error) => {
-      finishWithError(error as Error & { stderr?: string; stdout?: string });
-    });
-
-    child.once("close", (code, signal) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-
-      if (code === 0) {
-        resolve({ stderr, stdout });
-        return;
-      }
-
-      const reason = signal
-        ? `Bridge process exited from signal ${signal}.`
-        : `Bridge process exited with code ${code ?? "unknown"}.`;
-      const error = new Error(reason) as Error & {
-        stderr?: string;
-        stdout?: string;
-      };
-      error.stdout = stdout;
-      error.stderr = stderr;
-      reject(error);
-    });
-  });
-}
-
-function shouldForwardBridgeStderr(action: string): boolean {
-  return action === "discover";
 }
 
 function buildBridgeEnv(): NodeJS.ProcessEnv {
@@ -376,7 +295,7 @@ export function setHouseStrategy(input: {
   siteId: string;
   strategyMode: "auto" | "manual" | "self-consumption";
 }) {
-  return runBridge<ManagedDeviceRecord[]>("house-strategy-set", input);
+  return runBridge<BatteryStrategyCommandStatus[]>("house-strategy-set", input);
 }
 
 export function setHouseStrategyPlan(input: {

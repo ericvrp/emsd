@@ -256,22 +256,6 @@ function buildWeightedSampleWeight(sample: HistoricalMatchSample): number {
   return buildRecencyWeight(sample.dayOffset) * sample.similarityWeight;
 }
 
-function computeObservedGenerationCeiling(
-  generationIndex: TimestampedValueIndex,
-): number | null {
-  let ceiling: number | null = null;
-
-  for (const point of generationIndex.points) {
-    if (typeof point.value !== "number") {
-      continue;
-    }
-
-    ceiling = ceiling === null ? point.value : Math.max(ceiling, point.value);
-  }
-
-  return ceiling;
-}
-
 function computeWeightedRegressionRatio(
   samples: HistoricalMatchSample[],
 ): number {
@@ -313,6 +297,7 @@ function buildV2PredictionValue(input: {
 function predictSolarGenerationForForecastSample(
   forecastIndex: TimestampedValueIndex,
   generationIndex: TimestampedValueIndex,
+  generationCeilings: Array<number | null>,
   forecastValue: number | null,
   maxPrecedingDays: number,
   matchToleranceMs: number,
@@ -380,7 +365,13 @@ function predictSolarGenerationForForecastSample(
 
   return buildV2PredictionValue({
     forecastValue,
-    generationCeiling: computeObservedGenerationCeiling(generationIndex),
+    generationCeiling:
+      generationCeilings[
+        findTimestampInsertionIndex(
+          generationIndex.timestampsMs,
+          targetDate.getTime(),
+        ) - 1
+      ] ?? null,
     samples: matchSamples,
   });
 }
@@ -403,6 +394,13 @@ export function buildPredictedSolarGenerationSeries(input: {
   const generationIndex = buildTimestampedValueIndex(
     aggregateSolarGenerationByPeriodStart(input.solarEnergyProviderSamples),
   );
+  let ceiling: number | null = null;
+  const generationCeilings = generationIndex.points.map(({ value }) => {
+    if (value !== null) {
+      ceiling = ceiling === null ? value : Math.max(ceiling, value);
+    }
+    return ceiling;
+  });
   const targetSamples =
     resolvedOptions.targetForecastSamples ?? input.forecastSamples;
 
@@ -411,6 +409,7 @@ export function buildPredictedSolarGenerationSeries(input: {
     value: predictSolarGenerationForForecastSample(
       forecastIndex,
       generationIndex,
+      generationCeilings,
       sample.ghiWm2 ?? sample.value,
       resolvedOptions.maxPrecedingDays,
       resolvedOptions.matchToleranceMs,

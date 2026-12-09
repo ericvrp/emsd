@@ -14,6 +14,7 @@ export * from "./score-script-defaults";
 export * from "./dynamic-price-target-defaults";
 export * from "./dynamic-price-target-reserve";
 export * from "./battery-strategy";
+export * from "./battery-projection";
 export * from "./battery-strategy-shared";
 export * from "./site-load";
 export { deriveBatteryStatusFromPower } from "./battery-power";
@@ -51,6 +52,13 @@ export interface BatteryStrategyRecord {
   manualTargetSoc: number | null;
 }
 
+export interface BatteryStrategyCommandStatus {
+  id: number;
+  batteryId: string;
+  status: "pending" | "running" | "applied" | "failed";
+  message: string | null;
+}
+
 export type BatteryStrategyPlanItemKind = "default" | "daily";
 
 export type BatteryStrategyTargetMethod =
@@ -79,10 +87,16 @@ export interface BatteryStrategyRuntimeRecord {
   activeTargetSocPercent?: number | null;
   activeReserveSocPercent?: number | null;
   activeTargetTime?: string | null;
+  activeExpiresAt?: string | null;
+  activeEconomicInputRevision?: string | null;
+  pendingAutomaticWriteItemId?: string | null;
+  economicActionWindowUntil?: string | null;
   activeRecoveryTime?: string | null;
   activeEstimateDetails?: string | null;
   activeStartedAt: string | null;
   activeObservedAt: string | null;
+  activeLastProgressAt?: string | null;
+  activeProgressSocPercent?: number | null;
   activeStartSocPercent: number | null;
   lastTriggeredAtByItemId: Record<string, string>;
   lastTriggeredRecordedAtByItemId?: Record<string, string>;
@@ -196,6 +210,7 @@ export interface PriceSourceRecord {
   siteId: string;
   name: string;
   provider: PriceProvider;
+  homeId?: string | null;
   exportDeduction: number;
   config?: PriceSourceConfig;
   updatedAt: string;
@@ -409,10 +424,16 @@ export function createBatteryStrategyRuntime(): BatteryStrategyRuntimeRecord {
     activeTargetSocPercent: null,
     activeReserveSocPercent: null,
     activeTargetTime: null,
+    activeExpiresAt: null,
+    activeEconomicInputRevision: null,
+    pendingAutomaticWriteItemId: null,
+    economicActionWindowUntil: null,
     activeRecoveryTime: null,
     activeEstimateDetails: null,
     activeStartedAt: null,
     activeObservedAt: null,
+    activeLastProgressAt: null,
+    activeProgressSocPercent: null,
     activeStartSocPercent: null,
     lastTriggeredAtByItemId: {},
     lastTriggeredRecordedAtByItemId: {},
@@ -436,10 +457,15 @@ export function clearActiveBatteryStrategyRuntime(
     activeTargetSocPercent: null,
     activeReserveSocPercent: null,
     activeTargetTime: null,
+    activeExpiresAt: null,
+    activeEconomicInputRevision: null,
+    pendingAutomaticWriteItemId: null,
     activeRecoveryTime: null,
     activeEstimateDetails: null,
     activeStartedAt: null,
     activeObservedAt: null,
+    activeLastProgressAt: null,
+    activeProgressSocPercent: null,
     activeStartSocPercent: null,
     manualTargetMethod: null,
     manualTargetDurationMinutes: null,
@@ -495,10 +521,16 @@ export function createBatteryStrategyRuntimeForPlanApply(
     activeTargetSocPercent: null,
     activeReserveSocPercent: null,
     activeTargetTime: null,
+    activeExpiresAt: null,
+    activeEconomicInputRevision: null,
+    pendingAutomaticWriteItemId: null,
+    economicActionWindowUntil: null,
     activeRecoveryTime: null,
     activeEstimateDetails: null,
     activeStartedAt: null,
     activeObservedAt: null,
+    activeLastProgressAt: null,
+    activeProgressSocPercent: null,
     activeStartSocPercent: null,
     lastTriggeredAtByItemId,
     lastTriggeredRecordedAtByItemId,
@@ -1040,6 +1072,24 @@ function normalizeBatteryStrategyRuntime(
       candidate.activeTargetTime.length > 0
         ? candidate.activeTargetTime
         : null,
+    activeExpiresAt:
+      typeof candidate.activeExpiresAt === "string" &&
+      Number.isFinite(Date.parse(candidate.activeExpiresAt))
+        ? candidate.activeExpiresAt
+        : null,
+    activeEconomicInputRevision:
+      typeof candidate.activeEconomicInputRevision === "string"
+        ? candidate.activeEconomicInputRevision
+        : null,
+    pendingAutomaticWriteItemId:
+      typeof candidate.pendingAutomaticWriteItemId === "string"
+        ? candidate.pendingAutomaticWriteItemId
+        : null,
+    economicActionWindowUntil:
+      typeof candidate.economicActionWindowUntil === "string" &&
+      Number.isFinite(Date.parse(candidate.economicActionWindowUntil))
+        ? candidate.economicActionWindowUntil
+        : null,
     activeRecoveryTime:
       typeof candidate.activeRecoveryTime === "string" &&
       candidate.activeRecoveryTime.length > 0
@@ -1059,6 +1109,18 @@ function normalizeBatteryStrategyRuntime(
       typeof candidate.activeObservedAt === "string" &&
       candidate.activeObservedAt.length > 0
         ? candidate.activeObservedAt
+        : null,
+    activeLastProgressAt:
+      typeof candidate.activeLastProgressAt === "string" &&
+      Number.isFinite(Date.parse(candidate.activeLastProgressAt))
+        ? candidate.activeLastProgressAt
+        : null,
+    activeProgressSocPercent:
+      typeof candidate.activeProgressSocPercent === "number" &&
+      Number.isFinite(candidate.activeProgressSocPercent) &&
+      candidate.activeProgressSocPercent >= 0 &&
+      candidate.activeProgressSocPercent <= 100
+        ? candidate.activeProgressSocPercent
         : null,
     activeStartSocPercent:
       typeof candidate.activeStartSocPercent === "number" &&
@@ -1407,7 +1469,14 @@ export interface SolarForecastSampleRecord {
   cloudOpacityPercent: number | null;
 }
 
-export interface P1MeterSampleRecord {
+export interface PowerSampleCoverage {
+  /** Absent on historical rows captured before interval aggregation. */
+  coveredMs?: number;
+  positiveWh?: number;
+  negativeWh?: number;
+}
+
+export interface P1MeterSampleRecord extends PowerSampleCoverage {
   siteId: string;
   meterId: string;
   periodStart: string;
@@ -1415,7 +1484,7 @@ export interface P1MeterSampleRecord {
   powerW: number | null;
 }
 
-export interface BatteryPowerSampleRecord {
+export interface BatteryPowerSampleRecord extends PowerSampleCoverage {
   siteId: string;
   batteryId: string;
   periodStart: string;

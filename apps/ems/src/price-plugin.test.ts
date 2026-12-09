@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { DynamicPriceSourceRecord, SiteRecord } from "@emsd/core";
 import { getDynamicPriceSnapshot } from "./plugins/price";
+import { createFixedPricePoints } from "./plugins/price/fixed-import-price";
 
 const originalFetch = globalThis.fetch;
 const originalToken = process.env.TIBBER_ACCESS_TOKEN;
@@ -90,9 +91,9 @@ test("Tibber price plugin fetches today and tomorrow prices", async () => {
   ]);
 });
 
-test("Tibber price plugin prefers TIBBER_HOME_ID when set", async () => {
+test("Tibber price plugin uses the saved home and allows an environment override", async () => {
   process.env.TIBBER_ACCESS_TOKEN = "tibber-token";
-  process.env.TIBBER_HOME_ID = "home-2";
+  delete process.env.TIBBER_HOME_ID;
   globalThis.fetch = (async () => {
     return new Response(
       JSON.stringify({
@@ -137,7 +138,7 @@ test("Tibber price plugin prefers TIBBER_HOME_ID when set", async () => {
 
   const snapshot = await getDynamicPriceSnapshot({
     site: buildSite(),
-    source: buildSource(),
+    source: { ...buildSource(), homeId: "home-2" },
   });
 
   expect(snapshot.points).toEqual([
@@ -147,6 +148,12 @@ test("Tibber price plugin prefers TIBBER_HOME_ID when set", async () => {
       startsAt: "2026-04-07T11:00:00.000Z",
     },
   ]);
+  process.env.TIBBER_HOME_ID = "home-1";
+  const overridden = await getDynamicPriceSnapshot({
+    site: buildSite(),
+    source: { ...buildSource(), homeId: "home-2" },
+  });
+  expect(overridden.points[0]?.importPrice).toBe(0.201);
 });
 
 test("fixed import price plugin generates today and tomorrow quarter-hour prices", async () => {
@@ -175,7 +182,7 @@ test("fixed import price plugin generates today and tomorrow quarter-hour prices
 
   expect(snapshot.provider).toBe("fixed-import-price");
   expect(snapshot.providerLabel).toBe("Fixed import price");
-  expect(snapshot.points).toHaveLength(192);
+  expect(snapshot.points.length).toBeGreaterThanOrEqual(188);
   expect(snapshot.points[0]).toMatchObject({
     currency: "EUR",
     importPrice: 0.3,
@@ -206,3 +213,52 @@ function buildSource(): DynamicPriceSourceRecord {
     updatedAt: "2026-04-07T00:00:00.000Z",
   };
 }
+
+test("fixed tariffs cover the two local calendar days through DST", () => {
+  const prior = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Amsterdam";
+    const config = {
+      currency: "EUR" as const,
+      slots: [
+        { importPrice: 0.3, startTime: null, endTime: null, isoWeekdays: null },
+      ],
+    };
+    expect(createFixedPricePoints(config, new Date(2026, 2, 29))).toHaveLength(
+      188,
+    );
+    expect(createFixedPricePoints(config, new Date(2026, 9, 25))).toHaveLength(
+      196,
+    );
+  } finally {
+    if (prior === undefined) delete process.env.TZ;
+    else process.env.TZ = prior;
+  }
+});
+
+test("an overnight fixed tariff uses the weekday before midnight", () => {
+  const points = createFixedPricePoints(
+    {
+      currency: "EUR",
+      slots: [
+        {
+          importPrice: 0.15,
+          startTime: "23:00",
+          endTime: "06:00",
+          isoWeekdays: [7],
+        },
+        { importPrice: 0.3, startTime: null, endTime: null, isoWeekdays: null },
+      ],
+    },
+    new Date(2026, 3, 19),
+  );
+  const price = (day: number, hour: number) =>
+    points.find(
+      (point) => point.startsAt === new Date(2026, 3, day, hour).toISOString(),
+    )?.importPrice;
+  expect(price(19, 1)).toBe(0.3);
+  expect(price(19, 23)).toBe(0.15);
+  expect(price(20, 1)).toBe(0.15);
+  expect(price(20, 6)).toBe(0.3);
+  expect(price(20, 23)).toBe(0.3);
+});

@@ -19,6 +19,7 @@ export interface SiteLoadPoint {
 
 export interface ExpectedSiteLoadProfile {
   expectedLoadBySlot: Map<string, number>;
+  expectedLoadByWeekdayAndSlot: Map<number, Map<string, number>>;
   fallbackLoadW: number;
   historicalPeriodsUsed: number;
   sameWeekdayPeriodsUsed: number;
@@ -78,9 +79,9 @@ export function buildExpectedSiteLoadProfile(
 ): ExpectedSiteLoadProfile {
   const lookbackStartMs =
     anchor.getTime() - HISTORY_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
-  const targetWeekday = anchor.getDay();
-  const sameWeekdayCounts = new Map<string, number>();
+  const referenceWeekday = anchor.getDay();
   const buckets = new Map<string, number[]>();
+  const weekdayBuckets = new Map<number, Map<string, number[]>>();
   let historicalPeriodsUsed = 0;
   let sameWeekdayPeriodsUsed = 0;
 
@@ -103,32 +104,38 @@ export function buildExpectedSiteLoadProfile(
     buckets.set(slotKey, values);
     historicalPeriodsUsed += 1;
 
-    if (pointDate.getDay() !== targetWeekday) {
-      continue;
+    const weekday = pointDate.getDay();
+    const weekdaySlots =
+      weekdayBuckets.get(weekday) ?? new Map<string, number[]>();
+    const matches = weekdaySlots.get(slotKey) ?? [];
+    if (matches.length < MAX_SAME_WEEKDAY_MATCHES) {
+      matches.push(point.value);
+      weekdaySlots.set(slotKey, matches);
+      weekdayBuckets.set(weekday, weekdaySlots);
+      if (weekday === referenceWeekday) sameWeekdayPeriodsUsed += 1;
     }
-
-    const usedMatches = sameWeekdayCounts.get(slotKey) ?? 0;
-
-    if (usedMatches >= MAX_SAME_WEEKDAY_MATCHES) {
-      continue;
-    }
-
-    values.push(point.value);
-    sameWeekdayCounts.set(slotKey, usedMatches + 1);
-    sameWeekdayPeriodsUsed += 1;
   }
 
-  const rawExpectedLoadBySlot = new Map(
-    [...buckets.entries()].map(([slotKey, values]) => [
-      slotKey,
-      round2(mean(values)),
+  const expectedLoadBySlot = new Map(
+    [...buckets].map(([slot, values]) => [slot, round2(mean(values))]),
+  );
+  const expectedLoadByWeekdayAndSlot = new Map(
+    [...weekdayBuckets].map(([weekday, slots]) => [
+      weekday,
+      new Map(
+        [...slots].map(([slot, matches]) => [
+          slot,
+          // Keep all-day history, giving matching weekdays one extra vote.
+          round2(mean([...(buckets.get(slot) ?? []), ...matches])),
+        ]),
+      ),
     ]),
   );
-  const expectedLoadBySlot = rawExpectedLoadBySlot;
   const fallbackLoadW = round2(mean([...expectedLoadBySlot.values()]));
 
   return {
     expectedLoadBySlot,
+    expectedLoadByWeekdayAndSlot,
     fallbackLoadW,
     historicalPeriodsUsed,
     sameWeekdayPeriodsUsed,
@@ -146,8 +153,10 @@ export function resolveExpectedSiteLoadW(
     return profile.fallbackLoadW;
   }
 
+  const slot = getSlotKey(periodDate);
   return (
-    profile.expectedLoadBySlot.get(getSlotKey(periodDate)) ??
+    profile.expectedLoadByWeekdayAndSlot.get(periodDate.getDay())?.get(slot) ??
+    profile.expectedLoadBySlot.get(slot) ??
     profile.fallbackLoadW
   );
 }
@@ -231,14 +240,12 @@ function createLocalDayPeriods(dayKey: string): string[] {
   const start = getLocalDayStart(dayKey);
   const periods: string[] = [];
 
-  for (
-    let current = new Date(start);
-    current.getDate() === start.getDate();
-    current.setMinutes(
-      current.getMinutes() + DYNAMIC_PRICE_TARGET_PERIOD_MINUTES,
-    )
-  ) {
-    periods.push(current.toISOString());
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  const periodMs = DYNAMIC_PRICE_TARGET_PERIOD_MINUTES * 60_000;
+
+  for (let time = start.getTime(); time < end.getTime(); time += periodMs) {
+    periods.push(new Date(time).toISOString());
   }
 
   return periods;

@@ -86,17 +86,21 @@ function validateTime(value: string | null, field: string): void {
   }
 }
 
-function createFixedPricePoints(
+export function createFixedPricePoints(
   config: FixedImportPriceConfig,
   now: Date,
 ): PricePointRecord[] {
   const start = startOfLocalDay(now);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 2);
   const points: PricePointRecord[] = [];
 
-  for (let index = 0; index < (24 * 60 * 2) / PERIOD_MINUTES; index += 1) {
-    const startsAt = new Date(
-      start.getTime() + index * PERIOD_MINUTES * 60_000,
-    );
+  for (
+    let time = start.getTime();
+    time < end.getTime();
+    time += PERIOD_MINUTES * 60_000
+  ) {
+    const startsAt = new Date(time);
     const slot = config.slots.find((entry) => matchesSlot(entry, startsAt));
 
     if (!slot) {
@@ -131,23 +135,20 @@ function matchesSlot(
   slot: FixedImportPriceConfig["slots"][number],
   value: Date,
 ): boolean {
-  if (slot.isoWeekdays) {
-    const weekday = value.getDay() === 0 ? 7 : value.getDay();
-
-    if (!slot.isoWeekdays.includes(weekday)) {
-      return false;
-    }
-  }
-
-  if (slot.startTime === null && slot.endTime === null) {
-    return true;
-  }
-
   const minutes = value.getHours() * 60 + value.getMinutes();
   const start = slot.startTime ? parseTimeMinutes(slot.startTime) : 0;
   const end = slot.endTime ? parseTimeMinutes(slot.endTime) : 24 * 60;
+  const overnight = start > end;
+  const afterMidnight = overnight && minutes < end;
+  // An overnight slot belongs to the weekday on which it starts.
+  const weekday = ((value.getDay() + (afterMidnight ? 5 : 6)) % 7) + 1;
+  if (slot.isoWeekdays && !slot.isoWeekdays.includes(weekday)) {
+    return false;
+  }
 
-  return minutes >= start && minutes < end;
+  return overnight
+    ? minutes >= start || afterMidnight
+    : minutes >= start && minutes < end;
 }
 
 function parseTimeMinutes(value: string): number {

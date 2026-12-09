@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   type BatteryManualState,
@@ -33,8 +34,15 @@ import {
   fillSiteLoadSeriesForLocalDay,
   getCurrentLocalDayKey,
   getDaemonLockPath,
+  getDatabasePath,
+  resolveBatteryStrategyFromPlanItem,
   normalizeBatteryStrategyPlan,
 } from "@emsd/core";
+import {
+  type BatteryStrategyIntent,
+  enqueueBatteryStrategyCommands,
+  readBatteryStrategyCommandStatuses,
+} from "../../daemon/src/battery-strategy-commands";
 import {
   deleteWeatherForecast,
   openDaemonDatabase,
@@ -66,7 +74,6 @@ import {
   discoverHostDevices,
   getPreferredDiscoveryTarget,
 } from "./discover";
-import { logEmsError } from "./logging";
 import {
   SINGLE_BATTERY_LIMIT_ERROR,
   createBattery,
@@ -92,7 +99,6 @@ import {
   setBatteryEnabled,
   setBatteryMinimumDischargePercent,
   setBatteryPowerLimits,
-  setHouseStrategy,
   setHouseStrategyPlan,
   setMeterEnabled,
   updateDynamicPriceSource,
@@ -958,10 +964,6 @@ export async function runApiAction(
           : input.manualState === null
             ? null
             : firstBattery.manualState;
-      const manualPowerW =
-        strategyMode === "manual"
-          ? resolveBatteryManualPower(firstBattery, manualState)
-          : null;
       const manualChargeTargetSoc =
         typeof input.manualChargeTargetSoc === "number"
           ? input.manualChargeTargetSoc
@@ -994,8 +996,6 @@ export async function runApiAction(
           : null;
       const normalizedManualState =
         strategyMode === "manual" ? manualState : null;
-      const normalizedManualPowerW =
-        strategyMode === "manual" ? manualPowerW : null;
       const normalizedManualChargeTargetSoc =
         strategyMode === "manual" ? manualChargeTargetSoc : 100;
       const normalizedManualDischargeTargetSoc =
@@ -1011,7 +1011,7 @@ export async function runApiAction(
         strategyMode !== "auto" &&
         manualTargetMethod === "auto"
           ? await buildManualAutoTargets({
-              batteries,
+              batteries: batteries.filter((battery) => battery.enabled),
               manualState: normalizedManualState,
               now: new Date(),
               siteId,
@@ -1019,53 +1019,77 @@ export async function runApiAction(
             })
           : null;
 
-      for (const battery of batteries) {
-        const strategy = applyManualAutoTargetToStrategy(
-          {
-            manualChargeTargetSoc: normalizedManualChargeTargetSoc,
-            manualDischargeTargetSoc: normalizedManualDischargeTargetSoc,
-            strategyMode,
-            manualPowerW: normalizedManualPowerW,
-            manualState: normalizedManualState,
-            manualTargetSoc: normalizedManualTargetSoc,
-          },
-          {
-            manualState: normalizedManualState,
-            strategyMode,
-          },
-          manualAutoTargetByBatteryId?.[battery.id]?.targetSocPercent ?? null,
-        );
-
-        try {
-          await createBatteryPlugin(battery).setStrategy(strategy);
-        } catch (error) {
-          // Log the error but continue with other batteries
-          logEmsError(
-            `Failed to apply strategy to battery ${battery.id}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-
-      const updated = setHouseStrategy(
-        {
-          manualChargeTargetSoc: normalizedManualChargeTargetSoc,
-          manualDischargeTargetSoc: normalizedManualDischargeTargetSoc,
+      const commands = batteries.map((battery) => {
+        const autoTarget = manualAutoTargetByBatteryId?.[battery.id];
+        const strategy =
+          strategyMode === "auto"
+            ? resolveBatteryStrategyFromPlanItem({
+                item: battery.strategyPlan[0],
+                minimumDischargePercent: battery.minimumDischargePercent,
+                maximumChargePowerW: battery.maximumChargePowerW,
+                maximumDischargePowerW: battery.maximumDischargePowerW,
+              })
+            : applyManualAutoTargetToStrategy(
+                {
+                  manualChargeTargetSoc: normalizedManualChargeTargetSoc,
+                  manualDischargeTargetSoc: normalizedManualDischargeTargetSoc,
+                  strategyMode,
+                  manualPowerW:
+                    strategyMode === "manual"
+                      ? resolveBatteryManualPower(
+                          battery,
+                          normalizedManualState,
+                        )
+                      : null,
+                  manualState: normalizedManualState,
+                  manualTargetSoc: normalizedManualTargetSoc,
+                },
+                { manualState: normalizedManualState, strategyMode },
+                autoTarget?.targetSocPercent ?? null,
+              );
+        const intent: BatteryStrategyIntent = {
+          version: 1,
+          strategy,
+          manualModeActive:
+            input.manualModeActive === true && strategyMode !== "auto",
           manualLabel,
-          manualPowerW: normalizedManualPowerW,
-          manualState: normalizedManualState,
-          manualTargetSoc: normalizedManualTargetSoc,
-          manualTargetMethod,
-          manualTargetDurationMinutes,
-          manualTargetEndTime,
-          manualAutoTargetByBatteryId,
-          manualModeActive: input.manualModeActive === true,
-          strategyMode,
-        },
-        siteId,
-      );
+          targetMethod: manualTargetMethod,
+          targetDurationMinutes: manualTargetDurationMinutes,
+          targetEndTime: manualTargetEndTime,
+          autoTargetTime: autoTarget?.targetTime ?? null,
+        };
+        return { batteryId: battery.id, intent };
+      });
 
-      const now = new Date();
-      return updated.map((record) => toManagedDeviceRecord(record, now));
+      const db = new Database(getDatabasePath(), {
+        readwrite: true,
+        create: false,
+      });
+      try {
+        db.exec("PRAGMA busy_timeout = 5000;");
+        return enqueueBatteryStrategyCommands(db, siteId, commands);
+      } finally {
+        db.close();
+      }
+    }
+
+    case "house-strategy-command-status": {
+      const siteId = requireString(input.siteId, "siteId");
+      if (
+        !Array.isArray(input.ids) ||
+        input.ids.length > 50 ||
+        input.ids.some((id) => !Number.isSafeInteger(id) || id <= 0)
+      ) {
+        throw new Error(
+          "ids must be an array of up to 50 positive command IDs.",
+        );
+      }
+      const db = new Database(getDatabasePath(), { readonly: true });
+      try {
+        return readBatteryStrategyCommandStatuses(db, siteId, input.ids);
+      } finally {
+        db.close();
+      }
     }
 
     case "house-strategy-plan-set": {

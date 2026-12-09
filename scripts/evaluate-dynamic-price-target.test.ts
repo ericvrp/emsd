@@ -17,6 +17,36 @@ import {
   resolveEvaluationStrategyMarker,
 } from "./evaluate-dynamic-price-target";
 
+test("parseArgs supports listing and replaying saved decisions", () => {
+  expect(parseArgs(["--list-decisions", "--site=home"])).toMatchObject({
+    listDecisions: true,
+    siteId: "home",
+  });
+  expect(parseArgs(["--list-decisions", "--shadow-only"]).shadowOnly).toBe(
+    true,
+  );
+  expect(() => parseArgs(["--shadow-only"])).toThrow(
+    "requires --list-decisions",
+  );
+  expect(parseArgs(["--replay-decision=17"]).replayDecisionId).toBe(17);
+  expect(() => parseArgs(["--replay-decision=0"])).toThrow(
+    "positive decision ID",
+  );
+  expect(() => parseArgs(["--replay-decision=17", "--list-decisions"])).toThrow(
+    "not both",
+  );
+});
+
+test("parseArgs supports read-only shadow comparisons by captured decision ID", () => {
+  expect(parseArgs(["--shadow-decision=21"]).shadowDecisionId).toBe(21);
+  expect(() => parseArgs(["--shadow-decision=0"])).toThrow(
+    "positive decision ID",
+  );
+  expect(() =>
+    parseArgs(["--shadow-decision=21", "--replay-decision=21"]),
+  ).toThrow("cannot be combined");
+});
+
 test("parseArgs accepts --strategy for built-in dynamic price strategies", () => {
   expect(
     parseArgs([

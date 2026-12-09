@@ -8,6 +8,7 @@ import { fixedImportPricePlugin } from "./fixed-import-price";
 import { tibberPricePlugin } from "./tibber";
 
 export interface PriceRequest {
+  signal?: AbortSignal;
   site: SiteRecord;
   source: PriceSourceRecord;
 }

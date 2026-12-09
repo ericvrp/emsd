@@ -66,7 +66,6 @@ type EnphaseRequestOptions = {
   body?: string;
   headers?: Record<string, string>;
   method?: "GET" | "POST";
-  preferredSchemes?: Array<"https" | "http">;
   requestTimeoutMs?: number;
   serialHint?: string | null;
 };
@@ -103,10 +102,10 @@ export const enphaseSolarEnergyProviderDiscoveryPlugin: DiscoveryPlugin = {
   category: "solar-energy-provider",
   model: ENPHASE_DISCOVERY_MODEL,
   name: ENPHASE_DISCOVERY_NAME,
-  port: 80,
-  schemes: ["http"],
+  port: 443,
+  schemes: ["https"],
   async probe({ ipAddress }) {
-    const gatewayInfo = await fetchGatewayInfo(ipAddress, ["http", "https"], {
+    const gatewayInfo = await fetchGatewayInfo(ipAddress, {
       requestTimeoutMs: ENPHASE_DISCOVERY_LOCAL_REQUEST_TIMEOUT_MS,
     });
 
@@ -130,7 +129,7 @@ export const enphaseSolarEnergyProviderDiscoveryPlugin: DiscoveryPlugin = {
       ipAddress,
       model: ENPHASE_DISCOVERY_MODEL,
       name: ENPHASE_DISCOVERY_NAME,
-      port: 80,
+      port: 443,
       powerW: null,
       socPercent: null,
       state: "connected",
@@ -140,12 +139,10 @@ export const enphaseSolarEnergyProviderDiscoveryPlugin: DiscoveryPlugin = {
 
 async function fetchGatewayInfo(
   host: string,
-  preferredSchemes?: Array<"https" | "http">,
   requestOptions: Pick<EnphaseRequestOptions, "requestTimeoutMs"> = {},
 ): Promise<EnphaseGatewayInfo> {
   const responseText = await fetchEnphaseText(host, "/info.xml", {
     allowAuthentication: false,
-    ...(preferredSchemes ? { preferredSchemes } : {}),
     ...requestOptions,
   }).catch(() => null);
 
@@ -161,14 +158,12 @@ async function fetchProductionInfo(
 async function fetchProductionInfoForHost(
   host: string,
   serialHint: string | null,
-  preferredSchemes?: Array<"https" | "http">,
   requestOptions: Pick<EnphaseRequestOptions, "requestTimeoutMs"> = {},
 ): Promise<EnphaseProductionInfo> {
   const detailedText = await fetchEnphaseText(
     host,
     "/production.json?details=1",
     {
-      ...(preferredSchemes ? { preferredSchemes } : {}),
       ...requestOptions,
       serialHint,
     },
@@ -190,7 +185,6 @@ async function fetchProductionInfoForHost(
   }
 
   const fallbackText = await fetchEnphaseText(host, "/api/v1/production", {
-    ...(preferredSchemes ? { preferredSchemes } : {}),
     ...requestOptions,
     serialHint,
   });
@@ -215,35 +209,7 @@ async function fetchEnphaseResponse(
   path: string,
   options: EnphaseRequestOptions = {},
 ): Promise<Response> {
-  const schemes = options.preferredSchemes?.length
-    ? options.preferredSchemes
-    : (["https", "http"] as Array<"https" | "http">);
-  let lastError: unknown = null;
-
-  for (const scheme of schemes) {
-    try {
-      return await fetchEnphaseResponseForScheme(host, path, scheme, options);
-    } catch (error) {
-      if (isEnphaseTerminalError(error)) {
-        throw error;
-      }
-
-      lastError = error;
-    }
-  }
-
-  throw lastError instanceof Error
-    ? lastError
-    : new Error(`Enphase request failed for ${host}${path}`);
-}
-
-async function fetchEnphaseResponseForScheme(
-  host: string,
-  path: string,
-  scheme: "https" | "http",
-  options: EnphaseRequestOptions,
-): Promise<Response> {
-  const url = buildEnphaseLocalUrl(host, path, scheme);
+  const url = buildEnphaseLocalUrl(host, path);
   const method = options.method ?? "GET";
   const initialResponse = await fetchWithAction(
     url,
@@ -254,7 +220,7 @@ async function fetchEnphaseResponseForScheme(
       signal: AbortSignal.timeout(
         options.requestTimeoutMs ?? ENPHASE_LOCAL_REQUEST_TIMEOUT_MS,
       ),
-      ...buildEnphaseTlsOptions(scheme),
+      ...buildEnphaseTlsOptions(),
     },
     "Enphase local request",
   );
@@ -269,12 +235,6 @@ async function fetchEnphaseResponseForScheme(
   if (initialResponse.status !== 401 || options.allowAuthentication === false) {
     throw new Error(
       `Enphase request failed with HTTP ${initialResponse.status} for ${url}`,
-    );
-  }
-
-  if (scheme !== "https") {
-    throw new Error(
-      `Enphase local authentication requires HTTPS for ${host}${path}`,
     );
   }
 
@@ -295,7 +255,7 @@ async function fetchEnphaseResponseForScheme(
       signal: AbortSignal.timeout(
         options.requestTimeoutMs ?? ENPHASE_LOCAL_REQUEST_TIMEOUT_MS,
       ),
-      ...buildEnphaseTlsOptions(scheme),
+      ...buildEnphaseTlsOptions(),
     },
     "Enphase local request",
   );
@@ -425,7 +385,7 @@ async function createLocalEnphaseSession(
   host: string,
   token: string,
 ): Promise<EnphaseLocalSession> {
-  const url = buildEnphaseLocalUrl(host, "/auth/check_jwt", "https");
+  const url = buildEnphaseLocalUrl(host, "/auth/check_jwt");
   const response = await fetchWithAction(
     url,
     {
@@ -434,7 +394,7 @@ async function createLocalEnphaseSession(
       },
       method: "GET",
       signal: AbortSignal.timeout(ENPHASE_LOCAL_REQUEST_TIMEOUT_MS),
-      ...buildEnphaseTlsOptions("https"),
+      ...buildEnphaseTlsOptions(),
     },
     "Enphase local token exchange",
   );
@@ -786,18 +746,12 @@ function isDisabledKey(key: string): boolean {
   ].includes(key);
 }
 
-function buildEnphaseLocalUrl(
-  host: string,
-  path: string,
-  scheme: "https" | "http",
-): string {
-  return `${scheme}://${host}${path}`;
+function buildEnphaseLocalUrl(host: string, path: string): string {
+  return `https://${host}${path}`;
 }
 
-function buildEnphaseTlsOptions(scheme: "https" | "http"): RequestInit {
-  return scheme === "https"
-    ? ({ tls: { rejectUnauthorized: false } } as RequestInit)
-    : {};
+function buildEnphaseTlsOptions(): RequestInit {
+  return { tls: { rejectUnauthorized: false } } as RequestInit;
 }
 
 function parseInfoXml(responseText: string): EnphaseGatewayInfo {

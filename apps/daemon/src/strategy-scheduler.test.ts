@@ -5,18 +5,23 @@ import {
   BatteryStrategyTriggerKind,
   type DynamicPriceSampleRecord,
   type NormalizedBatteryInfo,
+  parseBatteryStrategyRuntimeJson,
+  stringifyBatteryStrategyRuntime,
 } from "@emsd/core";
+import { resolveEffectiveBatteryStrategy } from "../../ems/src/battery-plugins";
 import {
   formatDaemonLogTimestamp,
   formatScheduledItemCompletion,
+  getAutomaticActionExpiry,
+  getAutomaticActionStopReason,
   getDelayedChargePrepSkipReason,
   getLowPriceAutoTriggerAtForMarker,
-  getSameDayLowerPriorityBuiltInSuppressions,
   getScheduledItemCompletion,
   getSolarProductionControlDecision,
   getStrategyRuntimeTriggerAt,
   getStrategyTriggerAt,
   getTodayTriggerAt,
+  hasCurrentPriceInterval,
   isItemAlreadyTriggeredToday,
   needsCompletionTracking,
   shouldCompleteScheduledItem,
@@ -182,6 +187,186 @@ test("getStrategyRuntimeTriggerAt dedupes import-shortage by low-price marker", 
   ).toBe(true);
 });
 
+test("a marker handled before local midnight is still handled after midnight", () => {
+  const marker = new Date(2026, 9, 21, 3, 15);
+  expect(
+    isItemAlreadyTriggeredToday({
+      runtime: {
+        ...createBattery().strategyRuntime,
+        lastTriggeredAtByItemId: { shortage: marker.toISOString() },
+        lastTriggeredRecordedAtByItemId: {
+          shortage: new Date(2026, 9, 20, 23, 55).toISOString(),
+        },
+      },
+      itemId: "shortage",
+      triggerAt: marker,
+    }),
+  ).toBe(true);
+});
+
+test("Indevolt scheduled charging completes at the effective whole-percent target", () => {
+  const battery = createBattery({ plugin: "indevolt-battery" });
+  const item = createDailyItem({
+    manualState: "charging",
+    manualChargeTargetSoc: 99.05,
+    manualDischargeTargetSoc: null,
+    manualTargetSoc: 99.05,
+  });
+  const command = resolveEffectiveBatteryStrategy(battery, item);
+  expect(command.manualTargetSoc).toBe(99);
+  expect(
+    getScheduledItemCompletion({
+      battery,
+      item,
+      now: new Date("2026-04-09T08:00:00Z"),
+      runtime: {
+        ...battery.strategyRuntime,
+        activeStartedAt: "2026-04-09T07:00:00Z",
+        activeTargetSocPercent: command.manualTargetSoc,
+      },
+      sample: createSample({ socPercent: 99 }),
+    }),
+  ).toMatchObject({ reason: "charge-target-reached", targetSoc: 99 });
+});
+
+test("persisted price action deadlines expire after restart without telemetry", () => {
+  const item = createDailyItem({
+    triggerKind: BatteryStrategyTriggerKind.ExportSurplus,
+  });
+  const now = new Date("2026-04-09T12:00:00Z");
+  const expiresAt = getAutomaticActionExpiry({
+    item,
+    now,
+    markerAt: now,
+    prepHandoffAt: null,
+  });
+  expect(expiresAt?.toISOString()).toBe("2026-04-09T12:15:00.000Z");
+
+  const battery = createBattery();
+  battery.strategyRuntime = parseBatteryStrategyRuntimeJson(
+    stringifyBatteryStrategyRuntime({
+      ...battery.strategyRuntime,
+      activeItemId: item.id,
+      activeStartedAt: now.toISOString(),
+      activeExpiresAt: expiresAt?.toISOString() ?? null,
+    }),
+  );
+  expect(
+    getAutomaticActionStopReason({ battery, item, now, sample: null }),
+  ).toBeNull();
+  expect(
+    getAutomaticActionStopReason({
+      battery,
+      item,
+      now: new Date("2026-04-09T12:15:00Z"),
+      sample: null,
+    }),
+  ).toContain("deadline");
+});
+
+test("prep expires at its paired handoff even if the device cannot be polled", () => {
+  const item = createDailyItem({
+    triggerKind: BatteryStrategyTriggerKind.DelayedChargePrep,
+    manualState: "idle",
+    targetMethod: "auto",
+  });
+  const now = new Date("2026-04-09T12:00:00Z");
+  const handoff = new Date("2026-04-09T12:40:00Z");
+  const expiresAt = getAutomaticActionExpiry({
+    item,
+    now,
+    markerAt: now,
+    prepHandoffAt: handoff,
+  });
+  expect(expiresAt?.toISOString()).toBe(handoff.toISOString());
+  expect(
+    getAutomaticActionExpiry({ item, now, markerAt: now, prepHandoffAt: null }),
+  ).toBeNull();
+  const battery = createBattery();
+  battery.strategyRuntime = {
+    ...battery.strategyRuntime,
+    activeItemId: item.id,
+    activeStartedAt: now.toISOString(),
+    activeExpiresAt: handoff.toISOString(),
+  };
+  expect(
+    getAutomaticActionStopReason({
+      battery,
+      item,
+      now: handoff,
+      sample: null,
+    }),
+  ).toContain("deadline");
+});
+
+test("a persisted uncommitted automatic write requires recovery even with no active item", () => {
+  const battery = createBattery();
+  battery.strategyRuntime = parseBatteryStrategyRuntimeJson(
+    stringifyBatteryStrategyRuntime({
+      ...battery.strategyRuntime,
+      pendingAutomaticWriteItemId: "import-shortage",
+    }),
+  );
+  expect(
+    getAutomaticActionStopReason({
+      battery,
+      item: null,
+      now: new Date(),
+      sample: null,
+    }),
+  ).toContain("not committed");
+});
+
+test("an unconfirmed automatic discharge stops after two minutes", () => {
+  const item = createDailyItem({
+    triggerKind: BatteryStrategyTriggerKind.ExportSurplus,
+  });
+  const battery = createBattery({
+    strategyMode: "manual",
+    manualState: "discharging",
+  });
+  battery.strategyRuntime = {
+    ...battery.strategyRuntime,
+    activeItemId: item.id,
+    activeStartedAt: "2026-04-09T12:00:00Z",
+    activeExpiresAt: "2026-04-09T12:15:00Z",
+  };
+  const now = new Date("2026-04-09T12:02:00Z");
+  expect(
+    getAutomaticActionStopReason({
+      battery,
+      item,
+      now,
+      sample: createSample({ status: "idle" }),
+    }),
+  ).toContain("power direction");
+  expect(
+    getAutomaticActionStopReason({
+      battery,
+      item,
+      now,
+      sample: createSample({ status: "discharging" }),
+    }),
+  ).toBeNull();
+});
+
+test("legacy same-day suppression does not retire subsequent price markers", () => {
+  const battery = createBattery();
+  const itemId = "export-surplus";
+  const firstMarker = new Date(2026, 3, 9, 17);
+  const oldSuppression = new Date(2026, 3, 9, 23, 59, 59, 999).toISOString();
+  const runtime = parseBatteryStrategyRuntimeJson(
+    JSON.stringify({
+      ...battery.strategyRuntime,
+      suppressedUntilByItemId: { [itemId]: oldSuppression },
+      lastTriggeredAtByItemId: { [itemId]: oldSuppression },
+    }),
+  );
+  expect(
+    isItemAlreadyTriggeredToday({ runtime, itemId, triggerAt: firstMarker }),
+  ).toBe(false);
+});
+
 test("getStrategyRuntimeTriggerAt dedupes delayed-charging auto by low-price marker", () => {
   const item = createDailyItem({
     id: "delayed-charging",
@@ -213,45 +398,6 @@ test("getDelayedChargePrepSkipReason blocks prep when current charge is at least
   ).toBe(
     "skipped: current charge is already 100% for delayed-charge prep item prep-1",
   );
-});
-
-test("getSameDayLowerPriorityBuiltInSuppressions marks lower built-ins through local end of day", () => {
-  const exportSurplus = createDailyItem({
-    id: "export-surplus",
-    triggerKind: BatteryStrategyTriggerKind.ExportSurplus,
-  });
-  const delayedChargePrep = createDailyItem({
-    id: "delayed-charge-prep",
-    triggerKind: BatteryStrategyTriggerKind.DelayedChargePrep,
-  });
-  const delayedCharging = createDailyItem({
-    id: "delayed-charging",
-    triggerKind: BatteryStrategyTriggerKind.DelayedCharging,
-  });
-  const importShortage = createDailyItem({
-    id: "import-shortage",
-    triggerKind: BatteryStrategyTriggerKind.ImportShortage,
-  });
-  const suppressions = getSameDayLowerPriorityBuiltInSuppressions({
-    battery: {
-      strategyPlan: [
-        createDailyItem({ id: "default", kind: "default", triggerKind: null }),
-        exportSurplus,
-        delayedChargePrep,
-        delayedCharging,
-        importShortage,
-      ],
-    },
-    item: importShortage,
-    now: new Date("2026-04-09T02:30:00.000Z"),
-  });
-
-  expect(Object.keys(suppressions).sort()).toEqual([
-    "delayed-charge-prep",
-    "delayed-charging",
-    "export-surplus",
-  ]);
-  expect(new Date(suppressions["export-surplus"] ?? "").getHours()).toBe(23);
 });
 
 test("getStrategyTriggerAt returns the next upcoming price marker when none are due yet", () => {
@@ -356,6 +502,22 @@ test("getLowPriceAutoTriggerAtForMarker keeps a next-day delayed-charging marker
       ]),
     })?.toISOString(),
   ).toBe("2026-04-10T10:00:00.000Z");
+});
+
+test("a missing quarter-hour does not inherit the previous battery tariff", () => {
+  const samples = createDynamicPriceSamples([
+    ["2026-04-09T12:00:00.000Z", 0.08],
+    ["2026-04-09T12:30:00.000Z", 0.35],
+  ]);
+  expect(
+    hasCurrentPriceInterval(samples, new Date("2026-04-09T12:14:59Z")),
+  ).toBe(true);
+  expect(
+    hasCurrentPriceInterval(samples, new Date("2026-04-09T12:15:00Z")),
+  ).toBe(false);
+  expect(
+    hasCurrentPriceInterval(samples, new Date("2026-04-09T12:30:00Z")),
+  ).toBe(true);
 });
 
 test("getSolarProductionControlDecision disables solar when export price is negative", () => {

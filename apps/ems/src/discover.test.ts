@@ -186,8 +186,8 @@ test("getDiscoverySignatures exposes the discovery plugin catalog", () => {
       category: "solar-energy-provider",
       model: "enphase-local",
       name: "Enphase IQ Gateway",
-      port: 80,
-      schemes: ["http"],
+      port: 443,
+      schemes: ["https"],
     },
   ]);
 });
@@ -686,13 +686,15 @@ test("discoverHostDevices includes Indevolt capacity during discovery", async ()
   }
 });
 
-test("discoverHostDevices matches an Enphase IQ Gateway from info.xml", async () => {
+test("discoverHostDevices matches an Enphase IQ Gateway from HTTPS info.xml", async () => {
   const originalFetch = globalThis.fetch;
+  const requestedUrls: string[] = [];
 
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = String(input);
+    requestedUrls.push(url);
 
-    if (url === "http://192.168.1.40/info.xml") {
+    if (url === "https://192.168.1.40/info.xml") {
       return new Response(
         `
           <envoy_info>
@@ -707,7 +709,7 @@ test("discoverHostDevices matches an Enphase IQ Gateway from info.xml", async ()
       );
     }
 
-    if (url === "http://192.168.1.40/api/v1/production") {
+    if (url === "https://192.168.1.40/api/v1/production") {
       throw new Error(`Discovery should not fetch production from ${url}`);
     }
 
@@ -720,6 +722,12 @@ test("discoverHostDevices matches an Enphase IQ Gateway from info.xml", async ()
       host: "192.168.1.40",
     });
 
+    expect(requestedUrls).toContain("https://192.168.1.40/info.xml");
+    expect(
+      requestedUrls.some(
+        (url) => url.startsWith("http://") && url.endsWith("/info.xml"),
+      ),
+    ).toBe(false);
     expect(devices).toHaveLength(1);
     expect(devices[0]).toMatchObject({
       category: "solar-energy-provider",
@@ -727,7 +735,7 @@ test("discoverHostDevices matches an Enphase IQ Gateway from info.xml", async ()
       model: "enphase-local",
       name: "Enphase IQ Gateway",
       ipAddress: "192.168.1.40",
-      port: 80,
+      port: 443,
       powerW: null,
       state: "connected",
     });
@@ -737,24 +745,24 @@ test("discoverHostDevices matches an Enphase IQ Gateway from info.xml", async ()
   }
 });
 
-test("discoverHostDevices reads Enphase power from production.json fallback", async () => {
+test("discoverHostDevices identifies Enphase without reading production", async () => {
   const originalFetch = globalThis.fetch;
 
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = String(input);
 
-    if (url === "http://192.168.1.41/info.xml") {
+    if (url === "https://192.168.1.41/info.xml") {
       return new Response(
         "<envoy_info><device><software>D8.2.4222</software><pn>IQ Gateway</pn><sn>123456789013</sn></device></envoy_info>",
         { status: 200 },
       );
     }
 
-    if (url === "http://192.168.1.41/api/v1/production") {
+    if (url === "https://192.168.1.41/api/v1/production") {
       throw new Error(`Discovery should not fetch production from ${url}`);
     }
 
-    if (url === "http://192.168.1.41/production.json?details=1") {
+    if (url === "https://192.168.1.41/production.json?details=1") {
       throw new Error(`Discovery should not fetch production from ${url}`);
     }
 
@@ -774,7 +782,7 @@ test("discoverHostDevices reads Enphase power from production.json fallback", as
       model: "enphase-local",
       name: "Enphase IQ Gateway",
       ipAddress: "192.168.1.41",
-      port: 80,
+      port: 443,
       powerW: null,
       state: "connected",
     });
@@ -783,7 +791,7 @@ test("discoverHostDevices reads Enphase power from production.json fallback", as
   }
 });
 
-test("discoverHostDevices reads Enphase power from HTTPS discovery endpoints", async () => {
+test("discoverHostDevices accepts the Enphase gateway certificate during HTTPS discovery", async () => {
   const originalFetch = globalThis.fetch;
 
   globalThis.fetch = (async (
@@ -834,7 +842,7 @@ test("discoverHostDevices reads Enphase power from HTTPS discovery endpoints", a
       model: "enphase-local",
       name: "Enphase IQ Gateway",
       ipAddress: "192.168.1.42",
-      port: 80,
+      port: 443,
       powerW: null,
       state: "connected",
     });
@@ -843,7 +851,7 @@ test("discoverHostDevices reads Enphase power from HTTPS discovery endpoints", a
   }
 });
 
-test("discoverHostDevices reads Enphase power through owner-auth discovery when required", async () => {
+test("discoverHostDevices identifies Enphase without owner authentication", async () => {
   const originalFetch = globalThis.fetch;
   const originalUsername = process.env.ENPHASE_ENLIGHTEN_USERNAME;
   const originalPassword = process.env.ENPHASE_ENLIGHTEN_PASSWORD;
@@ -918,7 +926,7 @@ test("discoverHostDevices reads Enphase power through owner-auth discovery when 
       model: "enphase-local",
       name: "Enphase IQ Gateway",
       ipAddress: "192.168.1.43",
-      port: 80,
+      port: 443,
       powerW: null,
       state: "connected",
     });

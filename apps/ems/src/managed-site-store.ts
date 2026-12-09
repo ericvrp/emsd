@@ -8,7 +8,6 @@ import {
   type BatteryStrategyPlanRecord,
   type BatteryStrategyRecord,
   type BatteryStrategyRuntimeRecord,
-  type BatteryStrategyTargetMethod,
   type DynamicPriceSourceRecord,
   type MeterRecord,
   type PriceProvider,
@@ -18,7 +17,6 @@ import {
   type WeatherForecastSourceRecord,
   type WeatherForecastSurface,
   type WeatherProvider,
-  clearActiveBatteryStrategyRuntime,
   createBatteryStrategyRuntime,
   ensureParentDirectory,
   formatBatteryStrategyDisplayState,
@@ -33,6 +31,7 @@ import {
   stringifyBatteryStrategyPlan,
   stringifyBatteryStrategyRuntime,
 } from "@emsd/core";
+import { cancelBatteryStrategyCommands } from "../../daemon/src/battery-strategy-commands";
 import { upsertBatteryStrategyHistoryState } from "../../daemon/src/database";
 
 const SITE_REQUIRED_COLUMNS = [
@@ -198,27 +197,6 @@ interface CreateBatteryInput {
   manualChargeTargetSoc?: number | null;
   manualDischargeTargetSoc?: number | null;
   manualTargetSoc?: number | null;
-}
-
-interface UpdateBatteryStrategyInput {
-  strategyMode: BatteryStrategyMode;
-  manualLabel?: string | null;
-  manualState?: BatteryManualState | null;
-  manualPowerW?: number | null;
-  manualChargeTargetSoc?: number | null;
-  manualDischargeTargetSoc?: number | null;
-  manualTargetSoc?: number | null;
-  manualTargetMethod?: BatteryStrategyTargetMethod | null;
-  manualTargetDurationMinutes?: number | null;
-  manualTargetEndTime?: string | null;
-  manualAutoTargetByBatteryId?: Record<
-    string,
-    {
-      targetSocPercent: number | null;
-      targetTime: string | null;
-    }
-  > | null;
-  manualModeActive?: boolean;
 }
 
 interface UpdateBatteryStrategyPlanInput {
@@ -391,8 +369,11 @@ export function deleteSite(
       return null;
     }
 
-    deleteLinkedSiteResources(db, siteId);
-    db.query("DELETE FROM sites WHERE id = ?1").run(siteId);
+    db.transaction(() => {
+      assertSolarProductionRestored(db, siteId);
+      deleteLinkedSiteResources(db, siteId);
+      db.query("DELETE FROM sites WHERE id = ?1").run(siteId);
+    }).immediate();
     return site;
   } finally {
     db.close();
@@ -752,13 +733,18 @@ export function setBatteryEnabled(
       return null;
     }
 
-    db.query(
-      `
+    db.transaction(() => {
+      if (!enabled) {
+        cancelBatteryStrategyCommands(db, siteId, "Battery was disabled.", id);
+      }
+      db.query(
+        `
         UPDATE batteries
         SET enabled = ?2, updated_at = ?3
         WHERE id = ?1 AND site_id = ?4
       `,
-    ).run(id, enabled ? 1 : 0, new Date().toISOString(), siteId);
+      ).run(id, enabled ? 1 : 0, new Date().toISOString(), siteId);
+    }).immediate();
 
     return getBatteryByIdOrThrow(db, id, siteId);
   } finally {
@@ -824,132 +810,6 @@ export function getSolarEnergyProvider(
   }
 }
 
-export function setHouseStrategy(
-  input: UpdateBatteryStrategyInput,
-  siteId: string,
-  databasePath = getDatabasePath(),
-): BatteryRecord[] {
-  assertKnownSiteId(siteId, databasePath);
-  const db = openWritableDatabase(databasePath);
-
-  try {
-    assertWritableSchema(
-      db,
-      databasePath,
-      "batteries",
-      BATTERY_REQUIRED_COLUMNS,
-    );
-
-    const batteries = readBatteries(db, siteId);
-
-    if (batteries.length === 0) {
-      return [];
-    }
-
-    const observedAt = new Date().toISOString();
-
-    for (const battery of batteries) {
-      const tracksManualTarget = input.manualModeActive === true;
-      const waitsForObservedStart =
-        input.strategyMode === "manual" &&
-        (input.manualState === "charging" ||
-          input.manualState === "discharging");
-      const manualAutoTarget =
-        input.manualTargetMethod === "auto"
-          ? (input.manualAutoTargetByBatteryId?.[battery.id] ?? null)
-          : null;
-      const manualChargeTargetSoc =
-        manualAutoTarget !== null &&
-        input.strategyMode === "manual" &&
-        input.manualState === "charging"
-          ? manualAutoTarget.targetSocPercent
-          : (input.manualChargeTargetSoc ?? null);
-      const manualDischargeTargetSoc =
-        manualAutoTarget !== null &&
-        input.strategyMode === "manual" &&
-        input.manualState === "discharging"
-          ? manualAutoTarget.targetSocPercent
-          : (input.manualDischargeTargetSoc ?? null);
-      const manualTargetSoc =
-        manualAutoTarget !== null &&
-        (input.strategyMode === "self-consumption" ||
-          input.manualState === "charging" ||
-          input.manualState === "discharging" ||
-          input.manualState === "idle")
-          ? manualAutoTarget.targetSocPercent
-          : (input.manualTargetSoc ?? null);
-      const baseRuntime = clearActiveBatteryStrategyRuntime(
-        battery.strategyRuntime,
-      );
-      const nextRuntime = stringifyBatteryStrategyRuntime({
-        ...baseRuntime,
-        manualLabel: tracksManualTarget ? (input.manualLabel ?? null) : null,
-        manualTargetMethod: tracksManualTarget
-          ? (input.manualTargetMethod ?? "soc")
-          : null,
-        manualTargetDurationMinutes:
-          tracksManualTarget && input.manualTargetMethod === "duration"
-            ? (input.manualTargetDurationMinutes ?? null)
-            : null,
-        manualTargetEndTime:
-          tracksManualTarget && input.manualTargetMethod === "end-time"
-            ? (input.manualTargetEndTime ?? null)
-            : null,
-        activeTargetSocPercent:
-          tracksManualTarget && input.manualTargetMethod === "auto"
-            ? (manualAutoTarget?.targetSocPercent ?? null)
-            : null,
-        activeTargetTime:
-          tracksManualTarget && input.manualTargetMethod === "auto"
-            ? (manualAutoTarget?.targetTime ?? null)
-            : null,
-        manualTargetStartedAt: tracksManualTarget ? observedAt : null,
-      });
-
-      db.query(
-        `
-          UPDATE batteries
-          SET
-            strategy_mode = ?2,
-            manual_state = ?3,
-            manual_power_w = ?4,
-            manual_charge_target_soc = ?5,
-            manual_discharge_target_soc = ?6,
-            manual_target_soc = ?7,
-            manual_mode_active = ?8,
-            manual_mode_started = ?9,
-            strategy_runtime_json = ?10,
-            updated_at = ?11
-          WHERE id = ?1 AND site_id = ?12
-        `,
-      ).run(
-        battery.id,
-        input.strategyMode,
-        input.manualState ?? null,
-        input.manualPowerW ?? null,
-        manualChargeTargetSoc,
-        manualDischargeTargetSoc,
-        manualTargetSoc,
-        input.manualModeActive === true ? 1 : 0,
-        tracksManualTarget && !waitsForObservedStart ? 1 : 0,
-        nextRuntime,
-        observedAt,
-        siteId,
-      );
-
-      const updatedBattery = getBatteryByIdOrThrow(db, battery.id, siteId);
-      upsertBatteryStrategyHistoryState(
-        db,
-        buildBatteryStrategyHistoryRecord(updatedBattery, observedAt),
-      );
-    }
-
-    return readBatteries(db, siteId);
-  } finally {
-    db.close();
-  }
-}
-
 export function setHouseStrategyPlan(
   input: UpdateBatteryStrategyPlanInput,
   siteId: string,
@@ -966,38 +826,49 @@ export function setHouseStrategyPlan(
       BATTERY_REQUIRED_COLUMNS,
     );
 
-    const batteries = readBatteries(db, siteId);
+    return db
+      .transaction(() => {
+        cancelBatteryStrategyCommands(
+          db,
+          siteId,
+          "Superseded by a strategy plan save.",
+        );
+        const batteries = readBatteries(db, siteId);
 
-    if (batteries.length === 0) {
-      return [];
-    }
+        if (batteries.length === 0) {
+          return [];
+        }
 
-    const observedAt = new Date().toISOString();
+        const observedAt = new Date().toISOString();
 
-    for (const battery of batteries) {
-      const strategy =
-        input.strategy ??
-        resolveBatteryStrategyFromPlanItem({
-          item: input.strategyPlan[0],
-          minimumDischargePercent: battery.minimumDischargePercent,
-          maximumChargePowerW: battery.maximumChargePowerW,
-          maximumDischargePowerW: battery.maximumDischargePowerW,
-        });
-      const planChanged =
-        JSON.stringify(battery.strategyPlan) !==
-        JSON.stringify(input.strategyPlan);
-      const leavingManualMode = battery.manualModeActive;
-      const strategyRuntime = {
-        ...(input.strategyRuntime ?? createBatteryStrategyRuntime()),
-        lastPlanAcknowledgedAt:
-          battery.strategyRuntime.lastPlanAcknowledgedAt ?? null,
-        pendingPlanSavedAt:
-          battery.strategyRuntime.pendingPlanSavedAt ??
-          (planChanged || leavingManualMode ? observedAt : null),
-      };
+        for (const battery of batteries) {
+          const strategy =
+            input.strategy ??
+            resolveBatteryStrategyFromPlanItem({
+              item: input.strategyPlan[0],
+              minimumDischargePercent: battery.minimumDischargePercent,
+              maximumChargePowerW: battery.maximumChargePowerW,
+              maximumDischargePowerW: battery.maximumDischargePowerW,
+            });
+          const planChanged =
+            JSON.stringify(battery.strategyPlan) !==
+            JSON.stringify(input.strategyPlan);
+          const leavingManualMode = battery.manualModeActive;
+          const strategyRuntime = {
+            ...(input.strategyRuntime ?? createBatteryStrategyRuntime()),
+            pendingAutomaticWriteItemId:
+              battery.strategyRuntime.pendingAutomaticWriteItemId ?? null,
+            economicActionWindowUntil:
+              battery.strategyRuntime.economicActionWindowUntil ?? null,
+            lastPlanAcknowledgedAt:
+              battery.strategyRuntime.lastPlanAcknowledgedAt ?? null,
+            pendingPlanSavedAt:
+              battery.strategyRuntime.pendingPlanSavedAt ??
+              (planChanged || leavingManualMode ? observedAt : null),
+          };
 
-      db.query(
-        `
+          db.query(
+            `
           UPDATE batteries
           SET
             strategy_plan_json = ?2,
@@ -1013,32 +884,34 @@ export function setHouseStrategyPlan(
             updated_at = ?10
           WHERE id = ?1 AND site_id = ?11
         `,
-      ).run(
-        battery.id,
-        stringifyBatteryStrategyPlan(
-          input.strategyPlan,
-          strategy,
-          battery.minimumDischargePercent,
-        ),
-        strategy.strategyMode,
-        strategy.manualState ?? null,
-        strategy.manualPowerW ?? null,
-        strategy.manualChargeTargetSoc ?? null,
-        strategy.manualDischargeTargetSoc ?? null,
-        strategy.manualTargetSoc ?? null,
-        stringifyBatteryStrategyRuntime(strategyRuntime),
-        observedAt,
-        siteId,
-      );
+          ).run(
+            battery.id,
+            stringifyBatteryStrategyPlan(
+              input.strategyPlan,
+              strategy,
+              battery.minimumDischargePercent,
+            ),
+            strategy.strategyMode,
+            strategy.manualState ?? null,
+            strategy.manualPowerW ?? null,
+            strategy.manualChargeTargetSoc ?? null,
+            strategy.manualDischargeTargetSoc ?? null,
+            strategy.manualTargetSoc ?? null,
+            stringifyBatteryStrategyRuntime(strategyRuntime),
+            observedAt,
+            siteId,
+          );
 
-      const updatedBattery = getBatteryByIdOrThrow(db, battery.id, siteId);
-      upsertBatteryStrategyHistoryState(
-        db,
-        buildBatteryStrategyHistoryRecord(updatedBattery, observedAt),
-      );
-    }
+          const updatedBattery = getBatteryByIdOrThrow(db, battery.id, siteId);
+          upsertBatteryStrategyHistoryState(
+            db,
+            buildBatteryStrategyHistoryRecord(updatedBattery, observedAt),
+          );
+        }
 
-    return readBatteries(db, siteId);
+        return readBatteries(db, siteId);
+      })
+      .immediate();
   } finally {
     db.close();
   }
@@ -1179,10 +1052,13 @@ export function deleteBattery(
       return null;
     }
 
-    db.query("DELETE FROM batteries WHERE id = ?1 AND site_id = ?2").run(
-      id,
-      siteId,
-    );
+    db.transaction(() => {
+      cancelBatteryStrategyCommands(db, siteId, "Battery was deleted.", id);
+      db.query("DELETE FROM batteries WHERE id = ?1 AND site_id = ?2").run(
+        id,
+        siteId,
+      );
+    }).immediate();
     return existing;
   } finally {
     db.close();
@@ -1236,9 +1112,12 @@ export function deleteSolarEnergyProvider(
       return null;
     }
 
-    db.query(
-      "DELETE FROM solar_energy_providers WHERE id = ?1 AND site_id = ?2",
-    ).run(id, siteId);
+    db.transaction(() => {
+      assertSolarProductionRestored(db, siteId, id);
+      db.query(
+        "DELETE FROM solar_energy_providers WHERE id = ?1 AND site_id = ?2",
+      ).run(id, siteId);
+    }).immediate();
     return existing;
   } finally {
     db.close();
@@ -1497,7 +1376,7 @@ function updateSource(
         normalizeDynamicPriceProvider(
           input.provider ?? existingPriceSource.provider,
         ),
-        null,
+        existingPriceSource.homeId ?? null,
         input.exportDeduction ?? existingPriceSource.exportDeduction,
         JSON.stringify(input.config ?? existingPriceSource.config ?? null),
         new Date().toISOString(),
@@ -2115,10 +1994,31 @@ function normalizeSiteLocation(location: string | undefined): string {
   return `${coordinate.latitude.toFixed(6)}, ${coordinate.longitude.toFixed(6)}`;
 }
 
+function assertSolarProductionRestored(
+  db: Database,
+  siteId: string,
+  providerId: string | null = null,
+): void {
+  if (
+    hasTable(db, "solar_curtailments") &&
+    db
+      .query(`SELECT 1 FROM solar_curtailments
+      WHERE site_id = ?1 AND (?2 IS NULL OR provider_id = ?2)
+        AND status <> 'cooldown' LIMIT 1`)
+      .get(siteId, providerId)
+  ) {
+    throw new Error(
+      "Solar production is curtailed or awaiting recovery. Disable the Solar production control rule and wait for production to be restored before deleting.",
+    );
+  }
+}
+
 function deleteLinkedSiteResources(db: Database, siteId: string): void {
   const linkedTables = [
     "device_telemetry",
     "battery_strategy_history",
+    "battery_strategy_commands",
+    "solar_curtailments",
     "weather_forecasts",
     "dynamic_price_snapshots",
     "dynamic_price_samples",
@@ -2606,6 +2506,7 @@ function mapSourceRow(
     exportDeduction:
       typeof row.export_deduction === "number" ? row.export_deduction : 0.13,
     config: parsePriceSourceConfig(row.config_json),
+    homeId: row.home_id,
     updatedAt: row.updated_at,
   } satisfies DynamicPriceSourceRecord;
 }

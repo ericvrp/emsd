@@ -864,7 +864,7 @@ export async function setHouseStrategyAction(
         formData,
         "manualTargetSoc",
       );
-      await setHouseStrategy({
+      const commands = await setHouseStrategy({
         manualLabel,
         manualChargeTargetSoc:
           manualChargeTargetSocRaw === null ||
@@ -915,11 +915,18 @@ export async function setHouseStrategyAction(
             : "auto",
         siteId,
       });
+      const rejected = commands.find((command) => command.status === "failed");
+      if (rejected) {
+        throw new Error(
+          rejected.message ??
+            `Battery ${rejected.batteryId} rejected the request.`,
+        );
+      }
       return {
         notice:
           manualModeActiveRaw === "true"
-            ? "Applied manual mode for all batteries."
-            : "Updated strategy for all batteries.",
+            ? "Now Mode request queued."
+            : "Battery strategy request queued.",
         path: returnPath,
         tab: null,
       };

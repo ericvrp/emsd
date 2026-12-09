@@ -38,7 +38,7 @@ export const openMeteoWeatherPlugin: WeatherPlugin = {
         longitude,
         use15Minute,
       }),
-      { headers: { accept: "application/json" } },
+      { headers: { accept: "application/json" }, signal: input.signal ?? null },
     );
 
     if (!response.ok) {

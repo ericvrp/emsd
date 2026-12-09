@@ -28,11 +28,13 @@ export function OfflineAutoRetry() {
     }
   }, [data?.daemonRunning, router]);
 
-  return refreshError ? (
+  return (
     <RefreshWarning
       action={<PageRefreshButton />}
-      className="mb-6 w-full"
-      message={refreshError}
+      message={
+        refreshError ??
+        "The EMSD daemon is offline. Live readings may be out of date. Reconnecting automatically."
+      }
     />
-  ) : null;
+  );
 }

@@ -8,6 +8,7 @@ import {
   DYNAMIC_PRICE_TARGET_MIN_SOLAR_SURPLUS_W,
   DYNAMIC_PRICE_TARGET_PERIOD_MINUTES,
   type DynamicPriceSampleRecord,
+  type ExpectedSiteLoadProfile as LoadProfile,
   type NormalizedBatteryInfo,
   type P1MeterSampleRecord,
   PRICE_SELECTION_WINDOW_MS,
@@ -23,6 +24,7 @@ import {
   findSolarSurplusBounds,
   isDelayedChargingAutoDischargeItem,
   resolveExpectedSiteLoadW,
+  selectEconomicBatteryTarget,
 } from "@emsd/core";
 import {
   formatDaemonLogTimestamp,
@@ -75,6 +77,7 @@ export interface DynamicPriceTargetEstimate {
   };
   resolvedManualState: BatteryStrategyPlanItem["manualState"];
   skipReason: string | null;
+  retryOnMissingInputs?: boolean;
   startTime: string | null;
   startTimeBasisSocPercent: number | null;
   effectiveDischargePowerW: number | null;
@@ -91,13 +94,6 @@ export interface DynamicPriceTargetEstimate {
   } | null;
   windowKind: "general" | "morning-export-surplus" | "evening-export-surplus";
   importShortageDetails?: ImportShortageDynamicTargetDetails | null;
-}
-
-interface LoadProfile {
-  fallbackLoadW: number;
-  expectedLoadBySlot: Map<string, number>;
-  historicalPeriodsUsed: number;
-  sameWeekdayPeriodsUsed: number;
 }
 
 interface SolarRecoverySignal {
@@ -285,16 +281,7 @@ export function estimateDynamicPriceTarget(input: {
     p1MeterSamples: input.p1MeterSamples,
     solarEnergyProviderSamples: input.solarEnergyProviderSamples,
   });
-  const sharedLoadProfile = buildExpectedSiteLoadProfile(
-    historySeries,
-    input.now,
-  );
-  const loadProfile: LoadProfile = {
-    expectedLoadBySlot: sharedLoadProfile.expectedLoadBySlot,
-    fallbackLoadW: sharedLoadProfile.fallbackLoadW,
-    historicalPeriodsUsed: sharedLoadProfile.historicalPeriodsUsed,
-    sameWeekdayPeriodsUsed: sharedLoadProfile.sameWeekdayPeriodsUsed,
-  };
+  const loadProfile = buildExpectedSiteLoadProfile(historySeries, input.now);
   const isDelayedChargingAutoDischarge = isDelayedChargingAutoDischargeItem(
     input.item,
   );
@@ -331,7 +318,6 @@ export function estimateDynamicPriceTarget(input: {
       input.minimumSolarSurplusWOverride ?? MIN_SOLAR_SURPLUS_W,
     loadProfile,
     predictedSeries,
-    solarForecastSamples: input.solarForecastSamples,
     targetTime: targetTimeBeforeCapacityCheck,
   });
   if (input.sample.capacityWh === null) {
@@ -391,7 +377,6 @@ export function estimateDynamicPriceTarget(input: {
       minimumSolarSurplusW:
         input.minimumSolarSurplusWOverride ?? MIN_SOLAR_SURPLUS_W,
       predictedSeries,
-      solarForecastSamples: input.solarForecastSamples,
     });
   }
 
@@ -450,7 +435,6 @@ export function estimateDynamicPriceTarget(input: {
       input.minimumSolarSurplusWOverride ?? MIN_SOLAR_SURPLUS_W,
     loadProfile,
     predictedSeries,
-    solarForecastSamples: input.solarForecastSamples,
     targetTime,
   });
   const intervalEnergyEstimate = buildIntervalEnergyEstimate({
@@ -663,41 +647,212 @@ function buildPredictedSolarSeries(
   solarForecastSamples: SolarForecastSampleRecord[],
   solarEnergyProviderSamples: SolarEnergyProviderSampleRecord[],
 ): PredictedPoint[] {
+  const predicted = buildPredictedSolarGenerationSeries({
+    forecastSamples: solarForecastSamples,
+    solarEnergyProviderSamples,
+  });
   return applySolarSeriesSmoothing(
-    buildPredictedSolarGenerationSeries({
-      forecastSamples: solarForecastSamples,
-      solarEnergyProviderSamples,
-    }),
+    predicted,
     DEFAULT_SOLAR_PREDICTION_SMOOTHING_MODE,
+  ).map((point, index) =>
+    predicted[index]?.value === null ? predicted[index] : point,
   );
 }
 
-function buildPredictedSolarSeriesWithForecastFallback(
-  solarForecastSamples: SolarForecastSampleRecord[],
-  solarEnergyProviderSamples: SolarEnergyProviderSampleRecord[],
-): PredictedPoint[] {
-  const forecastByPeriodStart = new Map(
-    solarForecastSamples.map((sample) => [sample.periodStart, sample.value]),
+const ECONOMIC_PROJECTION_HOURS = 24;
+const MAX_FORECAST_AGE_MS = 3 * 3_600_000;
+const MAX_TARIFF_AGE_MS = 36 * 3_600_000;
+
+interface EconomicBatteryActionInput {
+  battery: BatteryRecord;
+  batteryPowerSamples: BatteryPowerSampleRecord[];
+  dynamicPriceSamples: DynamicPriceSampleRecord[];
+  exportDeduction: number | null;
+  expiresAt: Date;
+  kind: "charge" | "discharge";
+  limitPercent?: number;
+  now: Date;
+  observedAt: Date;
+  p1MeterSamples: P1MeterSampleRecord[];
+  sample: NormalizedBatteryInfo;
+  solarEnergyProviderSamples: SolarEnergyProviderSampleRecord[];
+  solarForecastSamples: SolarForecastSampleRecord[];
+}
+
+export interface EconomicActionSnapshot {
+  version: 1;
+  projection: Parameters<typeof selectEconomicBatteryTarget>[0] | null;
+  unavailableReason: string | null;
+}
+
+type EconomicBatteryDecision =
+  | { status: "unavailable" | "no-action" }
+  | { status: "selected"; targetPercent: number; expiresAtMs: number };
+
+export function assessEconomicBatteryAction(
+  input: EconomicBatteryActionInput,
+):
+  | { status: "unavailable" | "no-action" }
+  | { status: "selected"; targetPercent: number; expiresAt: Date } {
+  const decision = replayEconomicBatteryAction(
+    prepareEconomicBatteryAction(input),
   );
+  return decision.status === "selected"
+    ? {
+        status: "selected",
+        targetPercent: decision.targetPercent,
+        expiresAt: new Date(decision.expiresAtMs),
+      }
+    : decision;
+}
 
-  return buildPredictedSolarSeries(
-    solarForecastSamples,
-    solarEnergyProviderSamples,
-  ).map((point) => {
-    const forecastValue = forecastByPeriodStart.get(point.periodStart);
-    const fallbackValue =
-      typeof forecastValue === "number" ? Math.max(0, forecastValue) : null;
+export function replayEconomicBatteryAction(
+  snapshot: EconomicActionSnapshot,
+): EconomicBatteryDecision {
+  if (
+    snapshot.version !== 1 ||
+    snapshot.projection === null ||
+    snapshot.unavailableReason !== null
+  ) {
+    return { status: "unavailable" };
+  }
+  const decision = selectEconomicBatteryTarget(snapshot.projection);
+  return decision.status === "selected"
+    ? { ...decision, expiresAtMs: snapshot.projection.expiresAtMs }
+    : decision;
+}
 
+export function prepareEconomicBatteryAction(
+  input: EconomicBatteryActionInput,
+): EconomicActionSnapshot {
+  const { capacityWh, socPercent } = input.sample;
+  const { exportDeduction } = input;
+  if (
+    capacityWh === null ||
+    socPercent === null ||
+    exportDeduction === null ||
+    !Number.isFinite(exportDeduction) ||
+    exportDeduction < 0
+  ) {
     return {
-      ...point,
-      value:
-        point.value === null
-          ? fallbackValue
-          : fallbackValue === null
-            ? point.value
-            : Math.max(point.value, fallbackValue),
+      version: 1,
+      projection: null,
+      unavailableReason: "Battery capacity, SoC, or export tariff unavailable.",
     };
-  });
+  }
+
+  const startMs = input.now.getTime();
+  const periodMs = DEFAULT_PERIOD_MINUTES * 60_000;
+  const currentBucketMs = Math.floor(startMs / periodMs) * periodMs;
+  const maxEndMs = currentBucketMs + ECONOMIC_PROJECTION_HOURS * 3_600_000;
+  const expiresAtMs = Math.min(
+    input.expiresAt.getTime(),
+    currentBucketMs + periodMs,
+  );
+  const isFresh = (generatedAt: string, maximumAge: number) => {
+    const age = startMs - Date.parse(generatedAt);
+    return age >= 0 && age <= maximumAge;
+  };
+
+  const usableForecast = input.solarForecastSamples.filter((sample) =>
+    Date.parse(sample.periodStart) < currentBucketMs
+      ? Date.parse(sample.generatedAt) <= startMs
+      : isFresh(sample.generatedAt, MAX_FORECAST_AGE_MS),
+  );
+  const measuredSolar = input.solarEnergyProviderSamples.filter(
+    (sample) => Date.parse(sample.observedAt) <= startMs,
+  );
+  const predicted = new Map(
+    buildPredictedSolarSeries(usableForecast, measuredSolar).map((point) => [
+      Date.parse(point.periodStart),
+      point.value,
+    ]),
+  );
+  const profile = buildExpectedSiteLoadProfile(
+    buildHouseLoadHistorySeries({
+      batteryPowerSamples: input.batteryPowerSamples.filter(
+        (sample) => Date.parse(sample.observedAt) <= startMs,
+      ),
+      p1MeterSamples: input.p1MeterSamples.filter(
+        (sample) => Date.parse(sample.observedAt) <= startMs,
+      ),
+      solarEnergyProviderSamples: measuredSolar,
+    }),
+    input.now,
+  );
+  const prices = new Map(
+    input.dynamicPriceSamples
+      .filter(
+        (sample) =>
+          sample.currency === "EUR" &&
+          isFresh(sample.generatedAt, MAX_TARIFF_AGE_MS),
+      )
+      .map((sample) => [Date.parse(sample.periodStart), sample.importPrice]),
+  );
+  // Tomorrow's tariff may not have been published. Trim the missing tail,
+  // but leave gaps between published quarters for validation below.
+  let endMs = maxEndMs;
+  while (endMs > currentBucketMs && !prices.has(endMs - periodMs)) {
+    endMs -= periodMs;
+  }
+  if (endMs <= expiresAtMs) {
+    return {
+      version: 1,
+      projection: null,
+      unavailableReason: "No tariff horizon beyond the economic action window.",
+    };
+  }
+  const intervals = [];
+  let unavailableReason: string | null = null;
+  for (let time = currentBucketMs; time < endMs; time += periodMs) {
+    const solarW = predicted.get(time) ?? null;
+    const importPricePerKwh = prices.get(time) ?? null;
+    const loadW =
+      profile.expectedLoadBySlot.size > 0
+        ? resolveExpectedSiteLoadW(new Date(time), profile)
+        : null;
+    if (loadW === null || solarW === null || importPricePerKwh === null) {
+      unavailableReason ??= `Missing ${loadW === null ? "load" : solarW === null ? "calibrated solar" : "tariff"} at ${new Date(time).toISOString()}.`;
+    }
+    intervals.push({
+      startMs: time,
+      endMs: time + periodMs,
+      loadW,
+      solarW,
+      importPricePerKwh,
+      exportPricePerKwh:
+        importPricePerKwh === null ? null : importPricePerKwh - exportDeduction,
+    });
+  }
+
+  return {
+    version: 1,
+    unavailableReason,
+    projection: {
+      startMs,
+      endMs,
+      intervals,
+      expiresAtMs,
+      maxStateAgeMs: 30_000,
+      kind: input.kind,
+      requireChargeAboveReserve: true,
+      ...(input.limitPercent === undefined
+        ? {}
+        : { limitPercent: input.limitPercent }),
+      state: {
+        observedAtMs: input.observedAt.getTime(),
+        capacityWh,
+        storedWh: (capacityWh * socPercent) / 100,
+        reserveWh: (capacityWh * input.battery.minimumDischargePercent) / 100,
+        maxChargeW: input.battery.maximumChargePowerW,
+        maxDischargeW: input.battery.maximumDischargePowerW,
+        chargeEfficiency: 0.92,
+        dischargeEfficiency: 0.92,
+      },
+      wearPerKwh: 0.025,
+      marginPerKwh: 0.015,
+    },
+  };
 }
 
 export function resolveDelayedChargingLowPriceMarkerEligibility(input: {
@@ -713,7 +868,7 @@ export function resolveDelayedChargingLowPriceMarkerEligibility(input: {
     now: input.now,
     dynamicPriceSamples: input.dynamicPriceSamples,
   });
-  const predictedSeries = buildPredictedSolarSeriesWithForecastFallback(
+  const predictedSeries = buildPredictedSolarSeries(
     input.solarForecastSamples,
     input.solarEnergyProviderSamples,
   );
@@ -722,22 +877,12 @@ export function resolveDelayedChargingLowPriceMarkerEligibility(input: {
     p1MeterSamples: input.p1MeterSamples,
     solarEnergyProviderSamples: input.solarEnergyProviderSamples,
   });
-  const sharedLoadProfile = buildExpectedSiteLoadProfile(
-    historySeries,
-    input.now,
-  );
-  const loadProfile: LoadProfile = {
-    expectedLoadBySlot: sharedLoadProfile.expectedLoadBySlot,
-    fallbackLoadW: sharedLoadProfile.fallbackLoadW,
-    historicalPeriodsUsed: sharedLoadProfile.historicalPeriodsUsed,
-    sameWeekdayPeriodsUsed: sharedLoadProfile.sameWeekdayPeriodsUsed,
-  };
+  const loadProfile = buildExpectedSiteLoadProfile(historySeries, input.now);
 
   return resolveDelayedChargingMarkerEligibility({
     loadProfile,
     lowPriceMarkerTime,
     predictedSeries,
-    solarForecastSamples: input.solarForecastSamples,
   });
 }
 
@@ -751,7 +896,7 @@ export function resolveCurrentExpectedSolarSurplus(input: {
 }): CurrentExpectedSolarSurplus {
   const minimumSolarSurplusW =
     input.minimumSolarSurplusWOverride ?? MIN_SOLAR_SURPLUS_W;
-  const predictedSeries = buildPredictedSolarSeriesWithForecastFallback(
+  const predictedSeries = buildPredictedSolarSeries(
     input.solarForecastSamples,
     input.solarEnergyProviderSamples,
   );
@@ -760,16 +905,7 @@ export function resolveCurrentExpectedSolarSurplus(input: {
     p1MeterSamples: input.p1MeterSamples,
     solarEnergyProviderSamples: input.solarEnergyProviderSamples,
   });
-  const sharedLoadProfile = buildExpectedSiteLoadProfile(
-    historySeries,
-    input.now,
-  );
-  const loadProfile: LoadProfile = {
-    expectedLoadBySlot: sharedLoadProfile.expectedLoadBySlot,
-    fallbackLoadW: sharedLoadProfile.fallbackLoadW,
-    historicalPeriodsUsed: sharedLoadProfile.historicalPeriodsUsed,
-    sameWeekdayPeriodsUsed: sharedLoadProfile.sameWeekdayPeriodsUsed,
-  };
+  const loadProfile = buildExpectedSiteLoadProfile(historySeries, input.now);
   const currentPredictedPoint = getPredictedPointAtOrBefore(
     predictedSeries,
     input.now,
@@ -827,7 +963,11 @@ function getPredictedPointAtOrBefore(
     break;
   }
 
-  return currentPoint;
+  return currentPoint &&
+    now.getTime() - new Date(currentPoint.periodStart).getTime() <
+      DEFAULT_PERIOD_MINUTES * 60_000
+    ? currentPoint
+    : null;
 }
 
 function formatCurrentExpectedSolarSurplusSkipReason(input: {
@@ -872,7 +1012,7 @@ export function estimateImportShortage(input: {
   solarForecastSamples: SolarForecastSampleRecord[];
   triggerAt: Date;
 }): ImportShortageEstimate {
-  const predictedSeries = buildPredictedSolarSeriesWithForecastFallback(
+  const predictedSeries = buildPredictedSolarSeries(
     input.solarForecastSamples,
     input.solarEnergyProviderSamples,
   );
@@ -881,16 +1021,7 @@ export function estimateImportShortage(input: {
     p1MeterSamples: input.p1MeterSamples,
     solarEnergyProviderSamples: input.solarEnergyProviderSamples,
   });
-  const sharedLoadProfile = buildExpectedSiteLoadProfile(
-    historySeries,
-    input.now,
-  );
-  const loadProfile: LoadProfile = {
-    expectedLoadBySlot: sharedLoadProfile.expectedLoadBySlot,
-    fallbackLoadW: sharedLoadProfile.fallbackLoadW,
-    historicalPeriodsUsed: sharedLoadProfile.historicalPeriodsUsed,
-    sameWeekdayPeriodsUsed: sharedLoadProfile.sameWeekdayPeriodsUsed,
-  };
+  const loadProfile = buildExpectedSiteLoadProfile(historySeries, input.now);
   const historyStats = {
     historicalPeriodsUsed: loadProfile.historicalPeriodsUsed,
     sameWeekdayPeriodsUsed: loadProfile.sameWeekdayPeriodsUsed,
@@ -1022,7 +1153,7 @@ export function estimateImportShortageDynamicTarget(input: {
   solarEnergyProviderSamples: SolarEnergyProviderSampleRecord[];
   solarForecastSamples: SolarForecastSampleRecord[];
 }): DynamicPriceTargetEstimate {
-  const predictedSeries = buildPredictedSolarSeriesWithForecastFallback(
+  const predictedSeries = buildPredictedSolarSeries(
     input.solarForecastSamples,
     input.solarEnergyProviderSamples,
   );
@@ -1031,16 +1162,7 @@ export function estimateImportShortageDynamicTarget(input: {
     p1MeterSamples: input.p1MeterSamples,
     solarEnergyProviderSamples: input.solarEnergyProviderSamples,
   });
-  const sharedLoadProfile = buildExpectedSiteLoadProfile(
-    historySeries,
-    input.now,
-  );
-  const loadProfile: LoadProfile = {
-    expectedLoadBySlot: sharedLoadProfile.expectedLoadBySlot,
-    fallbackLoadW: sharedLoadProfile.fallbackLoadW,
-    historicalPeriodsUsed: sharedLoadProfile.historicalPeriodsUsed,
-    sameWeekdayPeriodsUsed: sharedLoadProfile.sameWeekdayPeriodsUsed,
-  };
+  const loadProfile = buildExpectedSiteLoadProfile(historySeries, input.now);
   const historyStats = {
     historicalPeriodsUsed: loadProfile.historicalPeriodsUsed,
     sameWeekdayPeriodsUsed: loadProfile.sameWeekdayPeriodsUsed,
@@ -1087,6 +1209,26 @@ export function estimateImportShortageDynamicTarget(input: {
       ? solarSurplusStart
       : null;
   const periodHours = resolvePeriodHours(input.solarForecastSamples);
+  const forecastByPeriod = new Map(
+    predictedSeries.map((point) => [
+      new Date(point.periodStart).getTime(),
+      point.value,
+    ]),
+  );
+  const periodMs = periodHours * 3_600_000;
+  let hasForecastCoverage = solarSurplusEnd !== null && periodMs > 0;
+  if (solarSurplusEnd !== null && periodMs > 0) {
+    for (
+      let time = Math.floor(input.now.getTime() / periodMs) * periodMs;
+      time < solarSurplusEnd.getTime();
+      time += periodMs
+    ) {
+      if (typeof forecastByPeriod.get(time) !== "number") {
+        hasForecastCoverage = false;
+        break;
+      }
+    }
+  }
   const intervalEnergyEstimate =
     solarSurplusEnd !== null && !Number.isNaN(solarSurplusEnd.getTime())
       ? buildIntervalEnergyEstimate({
@@ -1126,6 +1268,7 @@ export function estimateImportShortageDynamicTarget(input: {
   if (capacityWh === null || capacityWh <= 0 || currentSocPercent === null) {
     return {
       ...baseEstimate,
+      retryOnMissingInputs: true,
       skipReason: formatImportShortageSkipReason({
         currentSocPercent,
         lowPriceMarkerTime: input.lowPriceMarkerTime,
@@ -1136,16 +1279,20 @@ export function estimateImportShortageDynamicTarget(input: {
   }
 
   if (
+    !hasForecastCoverage ||
+    loadProfile.expectedLoadBySlot.size === 0 ||
     solarSurplusEnd === null ||
     intervalEnergyEstimate === null ||
     preSurplusEnergyEstimate === null
   ) {
     return {
       ...baseEstimate,
+      retryOnMissingInputs: true,
       skipReason: formatImportShortageSkipReason({
         currentSocPercent,
         lowPriceMarkerTime: input.lowPriceMarkerTime,
-        reason: "solar forecast unavailable",
+        reason:
+          "calibrated solar forecast or household load coverage unavailable",
         solarSurplusEndTime: solarSurplusEnd,
       }),
     };
@@ -1670,7 +1817,6 @@ function buildTargetTimeSignal(input: {
   targetTime: Date | null;
   loadProfile: LoadProfile;
   predictedSeries: PredictedPoint[];
-  solarForecastSamples: SolarForecastSampleRecord[];
 }): DynamicPriceTargetEstimate["targetTimeSignal"] {
   if (input.targetTime === null) {
     return null;
@@ -1680,15 +1826,10 @@ function buildTargetTimeSignal(input: {
     input.loadProfile.expectedLoadBySlot.size === 0
       ? null
       : resolveExpectedSiteLoadW(input.targetTime, input.loadProfile);
-  const predictedSolarW =
-    getPredictedSolarPowerAtOrAfter({
-      targetTime: input.targetTime,
-      predictedSeries: input.predictedSeries,
-    }) ??
-    getForecastSolarPowerAtOrAfter({
-      solarForecastSamples: input.solarForecastSamples,
-      targetTime: input.targetTime,
-    });
+  const predictedSolarW = getPredictedSolarPowerAtOrAfter({
+    targetTime: input.targetTime,
+    predictedSeries: input.predictedSeries,
+  });
 
   return {
     expectedHouseLoadW,
@@ -1698,27 +1839,6 @@ function buildTargetTimeSignal(input: {
         ? input.minimumSolarSurplusW
         : expectedHouseLoadW + input.minimumSolarSurplusW,
   };
-}
-
-function getForecastSolarPowerAtOrAfter(input: {
-  solarForecastSamples: SolarForecastSampleRecord[];
-  targetTime: Date;
-}): number | null {
-  for (const sample of input.solarForecastSamples) {
-    const sampleDate = new Date(sample.periodStart);
-
-    if (Number.isNaN(sampleDate.getTime())) {
-      continue;
-    }
-
-    if (sampleDate.getTime() < input.targetTime.getTime()) {
-      continue;
-    }
-
-    return typeof sample.value === "number" ? Math.max(0, sample.value) : null;
-  }
-
-  return null;
 }
 
 function getPredictedSolarPowerAtOrAfter(input: {
@@ -1736,7 +1856,10 @@ function getPredictedSolarPowerAtOrAfter(input: {
       continue;
     }
 
-    return typeof point.value === "number" ? Math.max(0, point.value) : null;
+    return pointDate.getTime() - input.targetTime.getTime() <
+      DEFAULT_PERIOD_MINUTES * 60_000 && typeof point.value === "number"
+      ? Math.max(0, point.value)
+      : null;
   }
 
   return null;
@@ -1752,7 +1875,6 @@ function estimateDelayedChargingAuto(input: {
   lowPriceMarkerTime: Date | null;
   minimumSolarSurplusW: number;
   predictedSeries: PredictedPoint[];
-  solarForecastSamples: SolarForecastSampleRecord[];
 }): DynamicPriceTargetEstimate {
   const historyStats = {
     historicalPeriodsUsed: input.loadProfile.historicalPeriodsUsed,
@@ -1880,7 +2002,6 @@ function estimateDelayedChargingAuto(input: {
     loadProfile: input.loadProfile,
     lowPriceMarkerTime: input.lowPriceMarkerTime,
     predictedSeries: input.predictedSeries,
-    solarForecastSamples: input.solarForecastSamples,
   });
   const markerSignal =
     input.lowPriceMarkerTime === null
@@ -1889,7 +2010,6 @@ function estimateDelayedChargingAuto(input: {
           loadProfile: input.loadProfile,
           minimumSolarSurplusW: input.minimumSolarSurplusW,
           predictedSeries: input.predictedSeries,
-          solarForecastSamples: input.solarForecastSamples,
           targetTime: input.lowPriceMarkerTime,
         });
   if (markerSignal === null) {
@@ -1924,11 +2044,8 @@ function estimateDelayedChargingAuto(input: {
   const expectedNetSolarFillPowerW =
     markerEligibility.expectedNetSolarFillPowerW;
 
-  const activationMode = lowestPrice > 0 ? "self-consumption" : "charging";
-  const effectiveFillPowerW =
-    activationMode === "self-consumption"
-      ? expectedNetSolarFillPowerW
-      : resolveDelayedChargingChargePowerW(input.battery);
+  const activationMode = "self-consumption";
+  const effectiveFillPowerW = expectedNetSolarFillPowerW;
 
   if (!markerEligibility.eligible) {
     return {
@@ -1960,59 +2077,10 @@ function estimateDelayedChargingAuto(input: {
       reasoning: "expected solar surplus at the low-price marker",
       requiredDischargeMinutes: null,
       resolvedManualState: null,
+      retryOnMissingInputs:
+        markerSignal.predictedSolarW === null ||
+        input.loadProfile.expectedLoadBySlot.size === 0,
       skipReason: `${formatDelayedChargingLowPriceMarkerSkipReason(markerEligibility)} for item ${input.item.id}`,
-      startTime: null,
-      startTimeBasisSocPercent: input.currentSocBasisPercent,
-      targetTime: input.lowPriceMarkerTime.toISOString(),
-      targetTimeSignal: {
-        expectedHouseLoadW: markerSignal.expectedHouseLoadW,
-        predictedSolarW: markerSignal.predictedSolarW,
-        recoveryThresholdW: markerSignal.recoveryThresholdW,
-      },
-      warning: null,
-      windowKind: "general",
-    };
-  }
-
-  if (effectiveFillPowerW === null || effectiveFillPowerW <= 0) {
-    const skipReason =
-      activationMode === "self-consumption"
-        ? `${formatDelayedChargingLowPriceMarkerSkipReason(markerEligibility)} for item ${input.item.id}`
-        : `skipped: maximum charge power unavailable for delayed charging item ${input.item.id}`;
-
-    return {
-      availability:
-        markerSignal.predictedSolarW === null ? "partial" : baseAvailability,
-      breakEvenTrace: [],
-      delayedChargingDetails: serializeDelayedChargingDetails({
-        activationMode,
-        currentSocBasisPercent: input.currentSocBasisPercent,
-        effectiveFillPowerW: 0,
-        energyToFullWh,
-        expectedHouseLoadAtMarkerW: markerSignal.expectedHouseLoadW,
-        expectedNetSolarFillPowerW,
-        lowestPrice,
-        lowPriceMarkerTime: input.lowPriceMarkerTime,
-        predictedSolarAtMarkerW: markerSignal.predictedSolarW,
-        targetChargePercent: 100,
-        timeToFullMinutes: 0,
-        triggerLeadTimeMinutes: 0,
-      }),
-      effectiveDischargePowerW: null,
-      energyBuckets: [],
-      estimatedRemainingEnergyWh: energyToFullWh,
-      estimatedReservePercentAtTargetTime: 100,
-      estimatedTargetPercent: 100,
-      expectedHouseLoadWh: 0,
-      historyStats,
-      predictedSolarGenerationWh: 0,
-      reasoning:
-        activationMode === "self-consumption"
-          ? "expected net solar fill power at the low-price marker"
-          : "full charging at the low-price marker",
-      requiredDischargeMinutes: null,
-      resolvedManualState: null,
-      skipReason,
       startTime: null,
       startTimeBasisSocPercent: input.currentSocBasisPercent,
       targetTime: input.lowPriceMarkerTime.toISOString(),
@@ -2064,12 +2132,9 @@ function estimateDelayedChargingAuto(input: {
     expectedHouseLoadWh: 0,
     historyStats,
     predictedSolarGenerationWh: 0,
-    reasoning:
-      activationMode === "self-consumption"
-        ? "expected net solar fill power at the low-price marker"
-        : "full charging at the low-price marker",
+    reasoning: "expected net solar fill power at the low-price marker",
     requiredDischargeMinutes: null,
-    resolvedManualState: activationMode === "charging" ? "charging" : null,
+    resolvedManualState: null,
     skipReason: null,
     startTime: triggerTime.toISOString(),
     startTimeBasisSocPercent: input.currentSocBasisPercent,
@@ -2203,22 +2268,16 @@ function resolveDelayedChargingMarkerSignal(input: {
   loadProfile: LoadProfile;
   minimumSolarSurplusW: number;
   predictedSeries: PredictedPoint[];
-  solarForecastSamples: SolarForecastSampleRecord[];
   targetTime: Date;
 }): DelayedChargingMarkerSignal {
   const expectedHouseLoadW = resolveExpectedSiteLoadW(
     input.targetTime,
     input.loadProfile,
   );
-  const predictedSolarW =
-    getPredictedSolarPowerAtOrAfter({
-      targetTime: input.targetTime,
-      predictedSeries: input.predictedSeries,
-    }) ??
-    getForecastSolarPowerAtOrAfter({
-      solarForecastSamples: input.solarForecastSamples,
-      targetTime: input.targetTime,
-    });
+  const predictedSolarW = getPredictedSolarPowerAtOrAfter({
+    targetTime: input.targetTime,
+    predictedSeries: input.predictedSeries,
+  });
 
   return {
     expectedHouseLoadW,
@@ -2231,7 +2290,6 @@ function resolveDelayedChargingMarkerEligibility(input: {
   loadProfile: LoadProfile;
   lowPriceMarkerTime: Date | null;
   predictedSeries: PredictedPoint[];
-  solarForecastSamples: SolarForecastSampleRecord[];
 }): DelayedChargingLowPriceMarkerEligibility {
   if (input.lowPriceMarkerTime === null) {
     return {
@@ -2247,7 +2305,6 @@ function resolveDelayedChargingMarkerEligibility(input: {
     loadProfile: input.loadProfile,
     minimumSolarSurplusW: MIN_SOLAR_SURPLUS_W,
     predictedSeries: input.predictedSeries,
-    solarForecastSamples: input.solarForecastSamples,
     targetTime: input.lowPriceMarkerTime,
   });
   const expectedNetSolarFillPowerW = round2(
@@ -2257,6 +2314,7 @@ function resolveDelayedChargingMarkerEligibility(input: {
 
   return {
     eligible:
+      input.loadProfile.expectedLoadBySlot.size > 0 &&
       markerSignal.predictedSolarW !== null &&
       markerSignal.predictedSolarW > markerSignal.expectedHouseLoadW,
     expectedHouseLoadW: markerSignal.expectedHouseLoadW,
@@ -2310,12 +2368,6 @@ function resolveExpectedFullAt(input: {
   }
 
   return null;
-}
-
-function resolveDelayedChargingChargePowerW(
-  battery: BatteryRecord,
-): number | null {
-  return battery.maximumChargePowerW > 0 ? battery.maximumChargePowerW : null;
 }
 
 function resolveDelayedChargingSocBasis(input: {
